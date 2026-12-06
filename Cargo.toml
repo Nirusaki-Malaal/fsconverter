@@ -3,7 +3,8 @@ name = "ext4-to-ntfs"
 version = "0.1.0"
 edition = "2021"
 default-run = "ext4-to-ntfs"
-description = "Zero-copy in-place ext4 to NTFS 3.1 converter in 100% pure safe Rust"
+description = "Linux filesystem image converters for ext4 and NTFS 3.1"
+rust-version = "1.89"
 
 [profile.release]
 opt-level = 3

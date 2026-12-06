@@ -2,7 +2,7 @@
 
 ## NTFS to ext4
 
-Build the reverse converter on Linux. It requires `ntfs-3g`, `fusermount3`, and e2fsprogs with support for `mkfs.ext4 -d` and `-E no_copy_xattrs`. The process needs permission to mount an NTFS image through FUSE. Depending on the system, this may require running the built binary with `sudo`.
+Build the reverse converter on Linux with Rust 1.89 or newer. It requires `ntfs-3g`, `fusermount3`, and e2fsprogs with support for `mkfs.ext4 -d` and `-E no_copy_xattrs`. The process needs permission to mount an NTFS image through FUSE. Depending on the system, this may require running the built binary with `sudo`.
 
 ```bash
 cargo build --release --locked --bin ntfs-to-ext4
@@ -15,7 +15,11 @@ The converter copies the file tree exposed by ntfs-3g, including regular files, 
 
 ## ext4 to NTFS
 
-The original converter requires 4 KiB ext4 blocks and `mkfs.ntfs`. Start with the default read-only scan. Use an unmounted backup copy for `--commit`. Commit overwrites the source, and an interruption during the boot-record writes can leave the image unusable. The forward converter skips symlinks and special files and can rename entries for Windows compatibility.
+The forward converter requires 4 KiB ext4 blocks and `mkfs.ntfs`. With `--commit`, it also uses GNU `cp` and `ntfsfix`. It skips symlinks and special files and can rename entries for Windows compatibility.
+
+Start with the default read-only scan. Commit takes an exclusive advisory lock, copies or reflinks the source to a private sibling directory, converts the copy, checks it with `ntfsfix -n`, and flushes the image before replacing the original pathname. It flushes the parent directory before reporting success. A commit requires an offline regular image with one hard link. Raw block devices are available for dry runs. Staging can require space for another image.
+
+Both tools require a local destination filesystem that supports atomic rename and durable file and directory sync. Shut down and detach any VM, loop device, or other writer using the source image first. The advisory locks coordinate these converters. Other applications can still ignore them. A forced stop can leave an unpublished temporary image or a read-only FUSE mount. When no converter is running, unmount any leftover `ntfs-to-ext4-*` mount with `fusermount3 -u`, then remove its temporary directory and any abandoned `.ext4-to-ntfs-*` or `.ntfs-to-ext4-*` staging directories.
 
 ```bash
 cargo run --release --locked --bin ext4-to-ntfs -- source.ext4.img

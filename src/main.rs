@@ -3,22 +3,23 @@
 mod bitmap;
 mod converter;
 mod ext4;
+mod forward_image;
 mod ntfs_format;
 mod ntfs_template;
 
 use std::env;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
 
-use crate::converter::convert_ext4_to_ntfs;
+use crate::converter::{convert_ext4_to_ntfs, ConversionReport};
 use crate::ext4::Ext4Reader;
 
 fn usage() {
     eprintln!(
-        "ext4-to-ntfs: In-place ext4 to NTFS 3.1 converter\n\
+        "ext4-to-ntfs: ext4 to NTFS 3.1 image converter\n\
          \n\
          USAGE:\n\
            ext4-to-ntfs <ext4_image_or_device> [--label NAME] [--temp-dir DIR] [--commit]\n\
@@ -26,7 +27,7 @@ fn usage() {
          OPTIONS:\n\
            --label NAME     NTFS volume label (defaults to existing ext4 label)\n\
            --temp-dir DIR   Directory for temporary sparse mkfs.ntfs template (default: /tmp)\n\
-           --commit         Overwrite the source image or device. Use an unmounted backup copy\n\
+           --commit         Validate a staged copy and replace an offline regular image file\n\
                             (Without --commit, the source is opened read-only.)\n"
     );
 }
@@ -73,14 +74,20 @@ fn run() -> io::Result<()> {
             "--label" => {
                 i += 1;
                 if i >= args.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "--label requires a value"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--label requires a value",
+                    ));
                 }
                 label = args[i].clone();
             }
             "--temp-dir" => {
                 i += 1;
                 if i >= args.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "--temp-dir requires a value"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--temp-dir requires a value",
+                    ));
                 }
                 temp_dir = PathBuf::from(&args[i]);
             }
@@ -105,17 +112,28 @@ fn run() -> io::Result<()> {
 
     let target_path = target_path
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing target path"))?;
-    let dry_run = !commit;
-
     let t0 = Instant::now();
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(commit)
-        .open(&target_path)?;
+    let report = if commit {
+        forward_image::commit(&target_path, |file, size| {
+            convert_image(file, size, &target_path, &label, &temp_dir, false)
+        })?
+    } else {
+        let mut file = File::open(&target_path)?;
+        let dev_bytes = file.seek(SeekFrom::End(0))?;
+        convert_image(&file, dev_bytes, &target_path, &label, &temp_dir, true)?
+    };
+    print_report(report, t0);
+    Ok(())
+}
 
-    // SeekFrom::End(0) works for BOTH regular image files AND Linux block devices!
-    let dev_bytes = file.seek(SeekFrom::End(0))?;
-    file.seek(SeekFrom::Start(0))?;
+fn convert_image(
+    file: &File,
+    dev_bytes: u64,
+    target_path: &PathBuf,
+    label: &str,
+    temp_dir: &std::path::Path,
+    dry_run: bool,
+) -> io::Result<ConversionReport> {
     if dev_bytes < 4 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -135,14 +153,18 @@ fn run() -> io::Result<()> {
         if dry_run {
             "DRY-RUN (read-only simulation; pass --commit to write)"
         } else {
-            "COMMIT (zero-copy in-place conversion)"
+            "COMMIT (staged image replacement)"
         }
     );
-    println!("Target: {} ({})", target_path.display(), format_mib(dev_bytes));
+    println!(
+        "Target: {} ({})",
+        target_path.display(),
+        format_mib(dev_bytes)
+    );
 
     println!("[1/3] Scanning ext4 filesystem (read-only)...");
     let scan = {
-        let reader = Ext4Reader::open(&file, dev_bytes)?;
+        let reader = Ext4Reader::open(file, dev_bytes)?;
         println!(
             "      ext4 label='{}', blocks={} ({} B/blk), groups={}, inodes={}",
             reader.sb.volume_label,
@@ -164,11 +186,17 @@ fn run() -> io::Result<()> {
         scan.skipped_special
     );
 
-    let part_start_sector = detect_part_start_sector(&target_path);
+    let part_start_sector = if file.metadata()?.is_file() {
+        0
+    } else {
+        detect_part_start_sector(target_path)
+    };
     println!("[2/3] Synthesizing NTFS 3.1 metadata in free ext4 space (part_start={part_start_sector}s)...");
-    let report = convert_ext4_to_ntfs(&file, scan, &label, part_start_sector, &temp_dir, dry_run)?;
+    convert_ext4_to_ntfs(file, scan, label, part_start_sector, temp_dir, dry_run)
+}
 
-    let elapsed = t0.elapsed();
+fn print_report(report: ConversionReport, started: Instant) {
+    let elapsed = started.elapsed();
     println!("[3/3] Done in {:.2}s!", elapsed.as_secs_f64());
     println!("------------------------------------------------------------");
     println!("  Committed to disk:       {}", report.committed);
@@ -176,7 +204,10 @@ fn run() -> io::Result<()> {
     println!("  Regular files converted: {}", report.files_converted);
     println!("  Hard links preserved:    {}", report.hardlinks_preserved);
     println!("  Sparse files:            {}", report.sparse_files);
-    println!("  Fragmented ($ATTR_LIST): {}", report.fragmented_attrlist_files);
+    println!(
+        "  Fragmented ($ATTR_LIST): {}",
+        report.fragmented_attrlist_files
+    );
     println!("  Symlinks skipped:        {}", report.symlinks_skipped);
     println!("  Colliding clusters moved:{}", report.evacuated_clusters);
     println!("  Total MFT records:       {}", report.total_mft_records);
@@ -204,7 +235,6 @@ fn run() -> io::Result<()> {
         }
     }
     println!("------------------------------------------------------------");
-    Ok(())
 }
 
 fn main() {

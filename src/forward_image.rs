@@ -1,0 +1,27 @@
+use std::fs::File;
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
+
+pub fn commit<T>(path: &Path, convert: impl FnOnce(&File, u64) -> io::Result<T>) -> io::Result<T> {
+    let source = LockedSource::open(absolute_filename(path)?, true)?;
+    let image = StagedImage::new(source.path.clone(), ".ext4-to-ntfs-")?;
+    run_tool(
+        Command::new("cp")
+            .args([
+                "--reflink=auto",
+                "--sparse=always",
+                "--preserve=mode,ownership,xattr",
+                "--",
+            ])
+            .arg(&source.path)
+            .arg(image.path()),
+    )?;
+    source.verify_unchanged()?;
+    let report = convert(image.file(), source.size())?;
+    run_tool(Command::new("ntfsfix").arg("-n").arg(image.path()))?;
+    image.publish(&source, true)?;
+    Ok(report)
+}

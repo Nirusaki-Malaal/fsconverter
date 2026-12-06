@@ -2,12 +2,14 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 
 const MIB: u64 = 1024 * 1024;
 const USAGE: &str =
@@ -71,17 +73,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Option<Opt
         size_mib,
         label,
     }))
-}
-
-fn run_tool(command: &mut Command) -> io::Result<()> {
-    let name = command.get_program().to_string_lossy().into_owned();
-    let status = command
-        .status()
-        .map_err(|err| io::Error::new(err.kind(), format!("could not run {name}: {err}")))?;
-    if !status.success() {
-        return Err(io::Error::other(format!("{name} failed ({status})")));
-    }
-    Ok(())
 }
 
 struct ReadOnlyMount {
@@ -187,23 +178,8 @@ fn check_tree(root: &Path) -> io::Result<u64> {
 }
 
 fn convert(options: Options) -> io::Result<()> {
-    let source = options.source.canonicalize()?;
-    let source_metadata = source.metadata()?;
-    if !source_metadata.is_file() {
-        return Err(input_error("source must be a regular NTFS volume image"));
-    }
-
-    let destination_name = options
-        .destination
-        .file_name()
-        .ok_or_else(|| input_error("destination must have a filename"))?;
-    let parent = options
-        .destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .canonicalize()?;
-    let destination = parent.join(destination_name);
+    let source = LockedSource::open(options.source.canonicalize()?, false)?;
+    let destination = absolute_filename(&options.destination)?;
     match destination.symlink_metadata() {
         Ok(_) => {
             return Err(io::Error::new(
@@ -216,21 +192,17 @@ fn convert(options: Options) -> io::Result<()> {
     }
 
     let size_mib = options.size_mib.unwrap_or_else(|| {
-        let source_mib = source_metadata.len().div_ceil(MIB);
+        let source_mib = source.size().div_ceil(MIB);
         source_mib + source_mib.div_ceil(8) + 64
     });
     let size = size_mib
         .checked_mul(MIB)
         .ok_or_else(|| input_error("destination image size exceeds the supported range"))?;
-    let mut source_mount = ReadOnlyMount::open(&source)?;
+    let mut source_mount = ReadOnlyMount::open(&source.path)?;
     let entries = check_tree(source_mount.directory.path())?;
 
-    // Stage beside the destination so the checked image can be published without replacing a file.
-    let staging = tempfile::Builder::new()
-        .prefix(".ntfs-to-ext4-")
-        .tempdir_in(&parent)?;
-    let image = tempfile::NamedTempFile::new_in(staging.path())?;
-    image.as_file().set_len(size)?;
+    let image = StagedImage::new(destination.clone(), ".ntfs-to-ext4-")?;
+    image.file().set_len(size)?;
     let inode_count = (entries + 128).max(size / (16 * 1024));
     let mut mkfs = Command::new("mkfs.ext4");
     mkfs.args([
@@ -253,11 +225,7 @@ fn convert(options: Options) -> io::Result<()> {
     source_mount.close()?;
 
     run_tool(Command::new("e2fsck").args(["-f", "-n"]).arg(image.path()))?;
-    image.as_file().sync_all()?;
-    image
-        .persist_noclobber(&destination)
-        .map_err(|err| err.error)?;
-    File::open(parent)?.sync_all()?;
+    image.publish(&source, false)?;
     println!("Created {} ({size_mib} MiB)", destination.display());
     Ok(())
 }
