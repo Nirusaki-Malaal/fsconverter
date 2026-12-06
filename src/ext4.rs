@@ -184,7 +184,13 @@ fn append_dir_entries(data: &[u8], entries: &mut Vec<(String, u32)>) -> io::Resu
         if child != 0 && name_len != 0 && file_type != 0xDE {
             let name = &data[offset + 8..offset + 8 + name_len];
             if name != b"." && name != b".." {
-                entries.push((String::from_utf8_lossy(name).into_owned(), child));
+                let name = std::str::from_utf8(name).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("ext4 inode {child} has a filename that is not valid UTF-8: {name:02x?}"),
+                    )
+                })?;
+                entries.push((name.to_owned(), child));
             }
         }
         offset += rec_len;

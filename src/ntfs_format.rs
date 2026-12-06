@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
 
 use crate::ext4::ExtentRun;
 
@@ -300,96 +299,6 @@ pub fn utf16_to_le_bytes(u: &[u16]) -> Vec<u8> {
         out.extend_from_slice(&c.to_le_bytes());
     }
     out
-}
-
-fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
-fn append_collision_suffix(clean: &str, suffix: u32) -> String {
-    if let Some(dot) = clean.rfind('.') {
-        if dot > 0 && dot + 1 < clean.len() {
-            return format!("{}_{}{}", &clean[..dot], suffix, &clean[dot..]);
-        }
-    }
-    format!("{clean}_{suffix}")
-}
-
-/// Sanitize an ext4 filename for NTFS/Windows safety and resolve case-insensitive
-/// collisions within a directory using the volume's `$UpCase` table.
-pub fn sanitize_dir_names(
-    names: &[String],
-    upcase: &UpCaseTable,
-    reserved_folded: &HashSet<Vec<u16>>,
-) -> (Vec<String>, Vec<(String, String)>) {
-    let mut used = reserved_folded.clone();
-    let mut out = Vec::with_capacity(names.len());
-    let mut renames = Vec::new();
-
-    for orig in names {
-        let mut clean: String = orig
-            .chars()
-            .map(|c| match c {
-                ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\\' | '/' | '\0' => '_',
-                c if (c as u32) < 0x20 => '_',
-                _ => c,
-            })
-            .collect();
-        // Avoid trailing dots/spaces (Windows dislikes them)
-        while clean.ends_with('.') || clean.ends_with(' ') {
-            clean.pop();
-        }
-        if clean.is_empty() || clean == "." || clean == ".." {
-            clean = "_unnamed".to_string();
-        }
-        if is_windows_reserved_name(&clean) {
-            clean = format!("_{clean}");
-        }
-        // NTFS max filename length is 255 UTF-16 code units
-        while clean.encode_utf16().count() > 240 {
-            clean.pop();
-        }
-
-        let mut candidate = clean.clone();
-        let mut suffix = 1u32;
-        while used.contains(&upcase.fold_utf16(&str_to_utf16(&candidate))) {
-            candidate = append_collision_suffix(&clean, suffix);
-            suffix += 1;
-        }
-        used.insert(upcase.fold_utf16(&str_to_utf16(&candidate)));
-        if candidate != *orig {
-            renames.push((orig.clone(), candidate.clone()));
-        }
-        out.push(candidate);
-    }
-
-    (out, renames)
 }
 
 pub fn resident_attr_size(name_len: usize, value_len: usize) -> usize {

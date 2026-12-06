@@ -15,7 +15,7 @@ The converter copies the file tree exposed by ntfs-3g, including regular files, 
 
 ## ext4 to NTFS
 
-The forward converter requires 4 KiB ext4 blocks and `mkfs.ntfs`. With `--commit`, it also uses GNU `cp` and `ntfsfix`. It skips symlinks and special files and can rename entries for Windows compatibility.
+The forward converter requires 4 KiB ext4 blocks and `mkfs.ntfs`. With `--commit`, it also uses GNU `cp` and `ntfsfix`. It skips symlinks and special files. Names with Windows-reserved characters, trailing dots or spaces, reserved device names, and NTFS case collisions receive deterministic new names. Legal names take priority, and the converter keeps names within 255 UTF-16 units. It rejects input with invalid UTF-8 filenames or more than 1,024 names for one inode before publishing.
 
 Start with the default read-only scan. Commit takes an exclusive advisory lock, copies or reflinks the source to a private sibling directory, converts the copy, checks it with `ntfsfix -n`, and flushes the image before replacing the original pathname. It flushes the parent directory before reporting success. A commit requires an offline regular image with one hard link. Raw block devices are available for dry runs. Staging can require space for another image.
 

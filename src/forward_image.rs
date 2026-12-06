@@ -19,6 +19,7 @@ pub fn commit<T>(path: &Path, convert: impl FnOnce(&File, u64) -> io::Result<T>)
             .arg(&source.path)
             .arg(image.path()),
     )?;
+    image.verify_named_file()?;
     source.verify_unchanged()?;
     let report = convert(image.file(), source.size())?;
     run_tool(Command::new("ntfsfix").arg("-n").arg(image.path()))?;

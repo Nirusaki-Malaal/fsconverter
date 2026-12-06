@@ -6,6 +6,7 @@ mod ext4;
 mod forward_image;
 mod ntfs_format;
 mod ntfs_template;
+mod windows_names;
 
 use std::env;
 use std::fs::File;

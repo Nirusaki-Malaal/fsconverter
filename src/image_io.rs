@@ -136,7 +136,18 @@ impl StagedImage {
         self.image.path()
     }
 
+    pub fn verify_named_file(&self) -> io::Result<()> {
+        if same_inode(&self.file().metadata()?, &self.path().symlink_metadata()?) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "staged image pathname no longer matches its file descriptor",
+            ))
+        }
+    }
+
     pub fn publish(self, source: &LockedSource, replace_source: bool) -> io::Result<()> {
+        self.verify_named_file()?;
         self.file().sync_all()?;
         let staging_dir = File::open(self.directory.path())?;
         staging_dir.sync_all()?;
