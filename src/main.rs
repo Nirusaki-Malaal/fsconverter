@@ -29,6 +29,7 @@ fn usage() {
            --label NAME     NTFS volume label (defaults to existing ext4 label)\n\
            --temp-dir DIR   Directory for temporary sparse mkfs.ntfs template (default: /tmp)\n\
            --commit         Validate a staged copy and replace an offline regular image file\n\
+           --allow-skipped  Permit committing when symlinks or special files would be omitted\n\
                             (Without --commit, the source is opened read-only.)\n"
     );
 }
@@ -66,11 +67,13 @@ fn run() -> io::Result<()> {
     let mut label = String::new();
     let mut temp_dir = PathBuf::from("/tmp");
     let mut commit = false;
+    let mut allow_skipped = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--commit" => commit = true,
+            "--allow-skipped" => allow_skipped = true,
             "--dry-run" => commit = false,
             "--label" => {
                 i += 1;
@@ -116,7 +119,17 @@ fn run() -> io::Result<()> {
     let t0 = Instant::now();
     let report = if commit {
         forward_image::commit(&target_path, |file, size| {
-            convert_image(file, size, &target_path, &label, &temp_dir, false)
+            let report = convert_image(file, size, &target_path, &label, &temp_dir, false)?;
+            if !allow_skipped && (report.symlinks_skipped > 0 || report.special_files_skipped > 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "conversion would omit {} symlinks and {} special files. Pass --allow-skipped to permit this",
+                        report.symlinks_skipped, report.special_files_skipped
+                    ),
+                ));
+            }
+            Ok(report)
         })?
     } else {
         let mut file = File::open(&target_path)?;
@@ -210,6 +223,10 @@ fn print_report(report: ConversionReport, started: Instant) {
         report.fragmented_attrlist_files
     );
     println!("  Symlinks skipped:        {}", report.symlinks_skipped);
+    println!(
+        "  Special files skipped:   {}",
+        report.special_files_skipped
+    );
     println!("  Colliding clusters moved:{}", report.evacuated_clusters);
     println!("  Total MFT records:       {}", report.total_mft_records);
     println!(
