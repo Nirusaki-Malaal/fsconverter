@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod bitmap;
+pub mod ext4;
 pub mod filesystem_checks;
 pub mod image_io;
+pub mod ntfs_mount;

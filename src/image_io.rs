@@ -1,6 +1,6 @@
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -92,6 +92,34 @@ impl LockedSource {
         self.initial.len()
     }
 
+    pub fn ensure_detached(&self) -> io::Result<()> {
+        for entry in std::fs::read_dir("/sys/block")? {
+            let entry = entry?;
+            if !entry.file_name().as_bytes().starts_with(b"loop") {
+                continue;
+            }
+            let backing = entry.path().join("loop/backing_file");
+            let bytes = match std::fs::read(backing) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let filename = std::ffi::OsStr::from_bytes(bytes.strip_suffix(b"\n").unwrap_or(&bytes));
+            if filename == self.path.as_os_str()
+                || std::fs::metadata(filename).is_ok_and(|meta| same_inode(&self.initial, &meta))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "source is attached to {}. Detach it before converting",
+                        entry.file_name().to_string_lossy()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn verify_unchanged(&self) -> io::Result<()> {
         let current = self.path.symlink_metadata()?;
         if !same_inode(&self.initial, &current) || version(&self.initial) != version(&current) {
@@ -167,6 +195,7 @@ impl StagedImage {
             )
         })?;
         source.verify_unchanged()?;
+        source.ensure_detached()?;
 
         let Self {
             image,

@@ -14,6 +14,7 @@ use crate::windows_names::sanitize_dir_names;
 use super::{disk::SafeDiskWriter, EXT4_ROOT_INO};
 
 pub(super) struct DirectoryEntries {
+    pub(super) verification: HashMap<u32, Vec<(String, u32)>>,
     pub(super) renames: Vec<(String, String)>,
     pub(super) filenames: HashMap<u32, Vec<Vec<u8>>>,
     pub(super) indexes: HashMap<u32, Vec<DirIndexItem>>,
@@ -24,7 +25,9 @@ pub(super) fn build_directory_entries(
     ordered_ext4_inos: &[u32],
     ext4_to_mft: &HashMap<u32, (u64, u16)>,
     tmpl: &NtfsTemplate,
+    verify: bool,
 ) -> DirectoryEntries {
+    let mut verification = HashMap::new();
     let mut root_reserved: HashSet<Vec<u16>> = HashSet::new();
     for sys_item in &tmpl.root_system_entries {
         root_reserved.insert(tmpl.upcase.fold_utf16(&sys_item.name_utf16));
@@ -60,6 +63,16 @@ pub(super) fn build_directory_entries(
         };
         let (clean_names, renames) = sanitize_dir_names(&raw_names, &tmpl.upcase, reserved);
         all_renames.extend(renames);
+        if verify {
+            verification.insert(
+                dir_ino,
+                valid_children
+                    .iter()
+                    .zip(&clean_names)
+                    .map(|((_, inode), name)| (name.clone(), *inode))
+                    .collect(),
+            );
+        }
 
         let mut items = Vec::with_capacity(
             valid_children.len()
@@ -148,6 +161,7 @@ pub(super) fn build_directory_entries(
     }
 
     DirectoryEntries {
+        verification,
         renames: all_renames,
         filenames: inode_fn_values,
         indexes: dir_index_items,
@@ -284,6 +298,7 @@ mod tests {
     fn validates_legacy_and_extended_windows_path_lengths() {
         let root = EXT4_ROOT_INO;
         let mut directories = DirectoryEntries {
+            verification: HashMap::new(),
             renames: Vec::new(),
             filenames: HashMap::new(),
             indexes: HashMap::new(),

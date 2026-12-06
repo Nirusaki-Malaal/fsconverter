@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod convert;
-mod mount;
+mod metadata;
 mod tree;
 
 const MIB: u64 = 1024 * 1024;
 const USAGE: &str =
-    "Usage: ntfs-to-ext4 [--size-mib MIB] [--label NAME] [--user-mapping FILE] [--] <source.ntfs.img> <new.ext4.img>";
+    "Usage: ntfs-to-ext4 [--size-mib MIB] [--label NAME] [--user-mapping FILE] [--verify-data] [--] <source.ntfs.img> <new.ext4.img>";
 
 struct Options {
     source: PathBuf,
@@ -21,6 +21,7 @@ struct Options {
     size_mib: Option<u64>,
     label: Option<String>,
     user_mapping: Option<PathBuf>,
+    verify_data: bool,
 }
 
 fn input_error(message: impl Into<String>) -> io::Error {
@@ -33,11 +34,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Option<Opt
     let mut size_mib = None;
     let mut label = None;
     let mut user_mapping = None;
+    let mut verify_data = false;
     let mut parse_flags = true;
 
     while let Some(arg) = args.next() {
         match (parse_flags, arg.to_str()) {
             (true, Some("-h" | "--help")) => return Ok(None),
+            (true, Some("--verify-data")) => verify_data = true,
             (true, Some("--")) => parse_flags = false,
             (true, Some("--size-mib")) if size_mib.is_none() => {
                 size_mib = Some(
@@ -82,6 +85,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Option<Opt
         size_mib,
         label,
         user_mapping,
+        verify_data,
     }))
 }
 

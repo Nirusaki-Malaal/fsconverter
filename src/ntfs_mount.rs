@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
-use ext4_to_ntfs::image_io::run_tool;
+use crate::image_io::run_tool;
 
 pub struct ReadOnlyMount {
     directory: tempfile::TempDir,

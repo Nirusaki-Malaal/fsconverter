@@ -25,6 +25,7 @@ const NTFS_ROOT_MFT: u64 = 5;
 const NTFS_ROOT_SEQ: u16 = 5;
 
 pub struct ConversionReport {
+    pub verification: HashMap<u32, Vec<(String, u32)>>,
     pub files_converted: usize,
     pub dirs_converted: usize,
     pub hardlinks_preserved: usize,
@@ -51,6 +52,7 @@ pub fn convert_ext4_to_ntfs(
     part_start_sector: u64,
     temp_dir: &Path,
     dry_run: bool,
+    verify: bool,
 ) -> io::Result<ConversionReport> {
     let effective_label = if !label.is_empty() {
         label.to_string()
@@ -152,7 +154,7 @@ pub fn convert_ext4_to_ntfs(
     mft_records.resize(next_mft_no as usize, [0u8; MFT_RECORD_SIZE]);
 
     let mut entries =
-        names::build_directory_entries(&scan, &ordered_ext4_inos, &ext4_to_mft, &tmpl);
+        names::build_directory_entries(&scan, &ordered_ext4_inos, &ext4_to_mft, &tmpl, verify);
     let windows_long_paths = names::audit_path_lengths(&entries, &ext4_to_mft)?;
     names::promote_small_files(
         &mut scan,
@@ -162,6 +164,7 @@ pub fn convert_ext4_to_ntfs(
         &mut writer,
     )?;
     let names::DirectoryEntries {
+        verification,
         renames: all_renames,
         filenames: inode_fn_values,
         indexes: mut dir_index_items,
@@ -234,6 +237,7 @@ pub fn convert_ext4_to_ntfs(
     )?;
 
     Ok(ConversionReport {
+        verification,
         files_converted,
         dirs_converted,
         hardlinks_preserved,

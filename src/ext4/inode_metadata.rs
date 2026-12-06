@@ -43,11 +43,12 @@ fn decode_time(raw: &[u8], base: usize, extra: usize, end: usize) -> io::Result<
     })
 }
 
-pub(super) struct InodeTimes {
-    pub(super) accessed: InodeTime,
-    pub(super) modified: InodeTime,
-    pub(super) changed: InodeTime,
-    pub(super) created: InodeTime,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InodeTimes {
+    pub accessed: InodeTime,
+    pub modified: InodeTime,
+    pub changed: InodeTime,
+    pub created: InodeTime,
 }
 
 pub(super) fn read_times(raw: &[u8]) -> io::Result<InodeTimes> {

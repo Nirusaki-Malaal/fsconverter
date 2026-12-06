@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod bitmap;
 mod converter;
-mod ext4;
 mod forward_image;
 mod ntfs_format;
 mod ntfs_template;
@@ -16,6 +14,8 @@ use std::process;
 use std::time::Instant;
 
 use crate::converter::{convert_ext4_to_ntfs, ConversionReport};
+use ext4_to_ntfs::{bitmap, ext4};
+
 use crate::ext4::{Ext4Reader, FsNodeKind};
 
 enum ConversionMode {
@@ -23,6 +23,7 @@ enum ConversionMode {
     Commit {
         allow_skipped: bool,
         allow_lossy_metadata: bool,
+        verify_data: bool,
     },
 }
 
@@ -37,6 +38,7 @@ fn usage() {
            --label NAME     NTFS volume label (defaults to existing ext4 label)\n\
            --temp-dir DIR   Directory for temporary sparse mkfs.ntfs template (default: /tmp)\n\
            --commit         Validate a staged copy and replace an offline regular image file\n\
+           --verify-data    Compare file contents before replacing the original image\n\
            --allow-skipped  Permit committing when symlinks or special files would be omitted\n\
            --allow-lossy-metadata  Permit discarding extended attributes and non-default POSIX metadata\n\
                             (Without --commit, the source is opened read-only.)\n"
@@ -78,6 +80,7 @@ fn run() -> io::Result<()> {
     let mut commit = false;
     let mut allow_skipped = false;
     let mut allow_lossy_metadata = false;
+    let mut verify_data = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -85,6 +88,7 @@ fn run() -> io::Result<()> {
             "--commit" => commit = true,
             "--allow-skipped" => allow_skipped = true,
             "--allow-lossy-metadata" => allow_lossy_metadata = true,
+            "--verify-data" => verify_data = true,
             "--dry-run" => commit = false,
             "--label" => {
                 i += 1;
@@ -127,6 +131,12 @@ fn run() -> io::Result<()> {
 
     let target_path = target_path
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing target path"))?;
+    if verify_data && !commit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--verify-data requires --commit",
+        ));
+    }
     let t0 = Instant::now();
     let report = if commit {
         forward_image::commit(&target_path, |file, size| {
@@ -139,6 +149,7 @@ fn run() -> io::Result<()> {
                 ConversionMode::Commit {
                     allow_skipped,
                     allow_lossy_metadata,
+                    verify_data,
                 },
             )
         })?
@@ -265,7 +276,22 @@ fn convert_image(
         detect_part_start_sector(target_path)
     };
     println!("[2/3] Synthesizing NTFS 3.1 metadata in free ext4 space (part_start={part_start_sector}s)...");
-    convert_ext4_to_ntfs(file, scan, label, part_start_sector, temp_dir, dry_run)
+    let verify = matches!(
+        mode,
+        ConversionMode::Commit {
+            verify_data: true,
+            ..
+        }
+    );
+    convert_ext4_to_ntfs(
+        file,
+        scan,
+        label,
+        part_start_sector,
+        temp_dir,
+        dry_run,
+        verify,
+    )
 }
 
 fn print_report(report: ConversionReport, started: Instant) {

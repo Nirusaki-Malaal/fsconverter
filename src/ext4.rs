@@ -2,14 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 
 use crate::bitmap::BitSet;
 
 mod inode_metadata;
 use inode_metadata::{read_posix_metadata, read_times, PosixMetadata};
-pub use inode_metadata::InodeTime;
+pub use inode_metadata::{InodeTime, InodeTimes};
 
 pub const BLOCK_SIZE: u64 = 4096;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
@@ -134,7 +134,12 @@ fn has_inline_data(raw_inode: &[u8]) -> bool {
 }
 
 fn inline_data_tail(raw_inode: &[u8]) -> io::Result<&[u8]> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 inline system.data xattr");
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ext4 inline system.data xattr",
+        )
+    };
     if raw_inode.len() < 130 {
         return Err(invalid());
     }
@@ -154,7 +159,9 @@ fn inline_data_tail(raw_inode: &[u8]) -> io::Result<&[u8]> {
         if next_entry > entries.len() {
             return Err(invalid());
         }
-        if entries[offset + 1] == EXT4_XATTR_INDEX_SYSTEM && &entries[name_start..name_end] == b"data" {
+        if entries[offset + 1] == EXT4_XATTR_INDEX_SYSTEM
+            && &entries[name_start..name_end] == b"data"
+        {
             if u32_le(entries, offset + 4) != 0 {
                 return Err(invalid());
             }
@@ -166,7 +173,10 @@ fn inline_data_tail(raw_inode: &[u8]) -> io::Result<&[u8]> {
             if start < next_entry + 4 {
                 return Err(invalid());
             }
-            return entries.get(start..).and_then(|data| data.get(..size)).ok_or_else(invalid);
+            return entries
+                .get(start..)
+                .and_then(|data| data.get(..size))
+                .ok_or_else(invalid);
         }
         offset = next_entry;
     }
@@ -177,14 +187,24 @@ fn append_dir_entries(data: &[u8], entries: &mut Vec<(String, u32)>) -> io::Resu
     let mut offset = 0;
     while offset < data.len() {
         if data.len() - offset < 8 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated ext4 directory entry"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated ext4 directory entry",
+            ));
         }
         let child = u32_le(data, offset);
         let rec_len = u16_le(data, offset + 4) as usize;
         let name_len = data[offset + 6] as usize;
         let file_type = data[offset + 7];
-        if rec_len < 8 || rec_len % 4 != 0 || rec_len > data.len() - offset || name_len > rec_len - 8 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 directory entry length"));
+        if rec_len < 8
+            || rec_len % 4 != 0
+            || rec_len > data.len() - offset
+            || name_len > rec_len - 8
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid ext4 directory entry length",
+            ));
         }
         // Skip unused entries and ext4 metadata checksum tails.
         if child != 0 && name_len != 0 && file_type != 0xDE {
@@ -233,7 +253,11 @@ fn group_has_superblock(group: u32, ro_compat: u32) -> bool {
     if (ro_compat & EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER) == 0 {
         return true;
     }
-    group == 0 || group == 1 || is_power_of(group, 3) || is_power_of(group, 5) || is_power_of(group, 7)
+    group == 0
+        || group == 1
+        || is_power_of(group, 3)
+        || is_power_of(group, 5)
+        || is_power_of(group, 7)
 }
 
 pub struct Ext4Reader<'a> {
@@ -318,7 +342,10 @@ impl<'a> Ext4Reader<'a> {
             || !inode_size.is_power_of_two()
             || first_data_block != 0
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 group geometry"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid ext4 group geometry",
+            ));
         }
 
         let is_64bit = (feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
@@ -332,26 +359,40 @@ impl<'a> Ext4Reader<'a> {
         let desc_size = if is_64bit {
             let size = u16_le(&sb_buf, 0xFE);
             if size < 64 || u64::from(size) > BLOCK_SIZE || !size.is_power_of_two() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 descriptor size"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ext4 descriptor size",
+                ));
             }
             size
         } else {
             32
         };
         if blocks_count < 2 || blocks_count > dev_bytes / BLOCK_SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ext4 block count exceeds image bounds or is too small"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 block count exceeds image bounds or is too small",
+            ));
         }
 
         let label_raw = &sb_buf[0x78..0x88];
-        let label_end = label_raw.iter().position(|&b| b == 0).unwrap_or(label_raw.len());
+        let label_end = label_raw
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(label_raw.len());
         let volume_label = String::from_utf8_lossy(&label_raw[..label_end]).into_owned();
 
         let num_groups = u32::try_from(blocks_count.div_ceil(u64::from(blocks_per_group)))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "too many ext4 block groups"))?;
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "too many ext4 block groups")
+            })?;
         if inodes_count < EXT4_ROOT_INO
             || u64::from(inodes_count) > u64::from(num_groups) * u64::from(inodes_per_group)
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 inode count"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid ext4 inode count",
+            ));
         }
 
         let reserved_gdt_blocks = u16_le(&sb_buf, 0xCE);
@@ -375,11 +416,19 @@ impl<'a> Ext4Reader<'a> {
         // Read block group descriptor table starting at block 1 (offset 4096)
         let gdt_bytes = u64::from(num_groups) * u64::from(desc_size);
         if gdt_bytes > (blocks_count - 1) * BLOCK_SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ext4 descriptor table exceeds filesystem bounds"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 descriptor table exceeds filesystem bounds",
+            ));
         }
-        let gdt_bytes = usize::try_from(gdt_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ext4 descriptor table too large"))?;
-        let inode_table_blocks = (u64::from(inodes_per_group) * u64::from(inode_size)).div_ceil(BLOCK_SIZE);
+        let gdt_bytes = usize::try_from(gdt_bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 descriptor table too large",
+            )
+        })?;
+        let inode_table_blocks =
+            (u64::from(inodes_per_group) * u64::from(inode_size)).div_ceil(BLOCK_SIZE);
         let mut gdt_buf = vec![0u8; gdt_bytes];
         read_exact_at(file, BLOCK_SIZE, &mut gdt_buf)?;
 
@@ -402,7 +451,10 @@ impl<'a> Ext4Reader<'a> {
                 || inode_table == 0
                 || inode_table + inode_table_blocks > blocks_count
             {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "ext4 group metadata outside filesystem bounds"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ext4 group metadata outside filesystem bounds",
+                ));
             }
             groups.push(GroupDesc {
                 block_bitmap,
@@ -422,7 +474,10 @@ impl<'a> Ext4Reader<'a> {
 
     fn read_block(&self, blk: u64, buf: &mut [u8; 4096]) -> io::Result<()> {
         if blk == 0 || blk >= self.sb.blocks_count {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "ext4 block outside filesystem bounds"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 block outside filesystem bounds",
+            ));
         }
         read_exact_at(self.file, blk * BLOCK_SIZE, buf)
     }
@@ -448,25 +503,24 @@ impl<'a> Ext4Reader<'a> {
         let mut free_map = BitSet::new(dev_clusters);
         let mut bmp_blk = [0u8; 4096];
 
-        let inode_table_blocks = ((self.sb.inodes_per_group as u64 * self.sb.inode_size as u64)
-            + BLOCK_SIZE
-            - 1)
-            / BLOCK_SIZE;
+        let inode_table_blocks =
+            ((self.sb.inodes_per_group as u64 * self.sb.inode_size as u64) + BLOCK_SIZE - 1)
+                / BLOCK_SIZE;
 
         for (g_idx, gd) in self.groups.iter().enumerate() {
             let group_start =
                 self.sb.first_data_block as u64 + g_idx as u64 * self.sb.blocks_per_group as u64;
-            let group_end = (group_start + self.sb.blocks_per_group as u64).min(self.sb.blocks_count);
+            let group_end =
+                (group_start + self.sb.blocks_per_group as u64).min(self.sb.blocks_count);
             let group_len = group_end.saturating_sub(group_start);
 
             if (gd.flags & EXT4_BG_BLOCK_UNINIT) != 0 {
                 // Uninitialized group: all blocks are free except this group's metadata
                 free_map.set_range(group_start, group_len);
                 if group_has_superblock(g_idx as u32, self.sb.feature_ro_compat) {
-                    let gdt_blocks = ((self.sb.num_groups as u64 * self.sb.desc_size as u64)
-                        + BLOCK_SIZE
-                        - 1)
-                        / BLOCK_SIZE;
+                    let gdt_blocks =
+                        ((self.sb.num_groups as u64 * self.sb.desc_size as u64) + BLOCK_SIZE - 1)
+                            / BLOCK_SIZE;
                     let sb_meta = 1 + gdt_blocks + self.sb.reserved_gdt_blocks as u64;
                     free_map.clear_range(group_start, sb_meta.min(group_len));
                 }
@@ -514,7 +568,10 @@ impl<'a> Ext4Reader<'a> {
         out: &mut Vec<(u64, Option<u64>, u64)>, // (logical_blk, phys_blk_or_hole, len)
     ) -> io::Result<()> {
         if node_bytes.len() < 12 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated extent header"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated extent header",
+            ));
         }
         let magic = u16_le(node_bytes, 0);
         if magic != 0xF30A {
@@ -529,7 +586,10 @@ impl<'a> Ext4Reader<'a> {
             || depth > 5
             || expected_depth.is_some_and(|expected| depth != expected)
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 extent tree"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid ext4 extent tree",
+            ));
         }
 
         if depth == 0 {
@@ -687,8 +747,13 @@ impl<'a> Ext4Reader<'a> {
                 push_run(&mut runs, None, lblk - vcn);
                 vcn = lblk;
             }
-            if lblk < vcn || phys.is_some_and(|block| block == 0 || block + len > self.sb.blocks_count) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid or overlapping ext4 data extent"));
+            if lblk < vcn
+                || phys.is_some_and(|block| block == 0 || block + len > self.sb.blocks_count)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid or overlapping ext4 data extent",
+                ));
             }
             let clipped_len = len.min(num_clusters - vcn);
             push_run(&mut runs, phys, clipped_len);
@@ -705,7 +770,10 @@ impl<'a> Ext4Reader<'a> {
             let head = &raw_inode[EXT4_INLINE_DATA_START..EXT4_INLINE_DATA_END];
             let tail = inline_data_tail(raw_inode)?;
             if file_size > (head.len() + tail.len()) as u64 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated ext4 inline file data"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated ext4 inline file data",
+                ));
             }
             let mut data = head.to_vec();
             data.extend_from_slice(tail);
@@ -738,7 +806,10 @@ impl<'a> Ext4Reader<'a> {
         if has_inline_data(raw_inode) {
             // The first four inline bytes store the parent inode. The head
             // and the system.data value are separate directory entry areas.
-            append_dir_entries(&raw_inode[EXT4_INLINE_DATA_START + 4..EXT4_INLINE_DATA_END], &mut entries)?;
+            append_dir_entries(
+                &raw_inode[EXT4_INLINE_DATA_START + 4..EXT4_INLINE_DATA_END],
+                &mut entries,
+            )?;
             append_dir_entries(inline_data_tail(raw_inode)?, &mut entries)?;
             return Ok(entries);
         }
@@ -756,6 +827,98 @@ impl<'a> Ext4Reader<'a> {
         Ok(entries)
     }
 
+    pub fn directory_entries(&self, inode: u32) -> io::Result<Vec<(String, u32)>> {
+        let raw = self.read_inode_raw(inode)?;
+        if u16_le(&raw, 0) & S_IFMT != S_IFDIR {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected an ext4 directory",
+            ));
+        }
+        self.read_dir_entries(&raw, u64::from(u32_le(&raw, 4)))
+    }
+
+    pub fn inode_times(&self, inode: u32) -> io::Result<InodeTimes> {
+        read_times(&self.read_inode_raw(inode)?)
+    }
+
+    pub fn verify_symlink(&self, inode: u32, expected: &[u8]) -> io::Result<()> {
+        let raw = self.read_inode_raw(inode)?;
+        let size = u64::from(u32_le(&raw, 4));
+        let mismatch = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 symlink differs from source",
+            )
+        };
+        if u16_le(&raw, 0) & S_IFMT != S_IFLNK || size != expected.len() as u64 {
+            return Err(mismatch());
+        }
+        if size < 60 && u32_le(&raw, 0x1c) == 0 && !has_inline_data(&raw) {
+            if &raw[0x28..0x28 + size as usize] != expected {
+                return Err(mismatch());
+            }
+        } else if self.read_inode_bytes(&raw, size)? != expected {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
+    pub fn verify_regular_file(
+        &self,
+        inode: u32,
+        source_size: u64,
+        source: &mut impl Read,
+        buffers: &mut [[u8; 65536]; 2],
+    ) -> io::Result<()> {
+        let raw = self.read_inode_raw(inode)?;
+        let size = u64::from(u32_le(&raw, 4)) | (u64::from(u32_le(&raw, 0x6c)) << 32);
+        let mismatch = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 file content differs from source",
+            )
+        };
+        if u16_le(&raw, 0) & S_IFMT != S_IFREG || size != source_size {
+            return Err(mismatch());
+        }
+        let [expected, actual] = buffers;
+        if has_inline_data(&raw) {
+            let bytes = self.read_inode_bytes(&raw, size)?;
+            source.read_exact(&mut expected[..bytes.len()])?;
+            if expected[..bytes.len()] != bytes {
+                return Err(mismatch());
+            }
+            return Ok(());
+        }
+
+        let mut remaining = size;
+        for run in self.get_inode_extents(&raw, size)? {
+            let mut offset = run.lcn.map(|block| block * BLOCK_SIZE);
+            let mut left = remaining.min(run.len * BLOCK_SIZE);
+            remaining -= left;
+            while left > 0 {
+                let length = left.min(actual.len() as u64) as usize;
+                source.read_exact(&mut expected[..length])?;
+                let matches = if let Some(byte) = offset.as_mut() {
+                    read_exact_at(self.file, *byte, &mut actual[..length])?;
+                    *byte += length as u64;
+                    actual[..length] == expected[..length]
+                } else {
+                    expected[..length].iter().all(|&byte| byte == 0)
+                };
+                if !matches {
+                    return Err(mismatch());
+                }
+                left -= length as u64;
+            }
+        }
+        if remaining != 0 {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
     pub fn scan(&self) -> io::Result<Ext4ScanResult> {
         let dev_clusters = self.dev_bytes / BLOCK_SIZE;
         let ext4_free_map = self.build_ext4_free_map(dev_clusters)?;
@@ -770,8 +933,13 @@ impl<'a> Ext4Reader<'a> {
                 continue;
             }
             let raw = self.read_inode_raw(ino)?;
-            if has_inline_data(&raw) && self.sb.feature_incompat & EXT4_FEATURE_INCOMPAT_INLINE_DATA == 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "inline inode without ext4 inline_data feature"));
+            if has_inline_data(&raw)
+                && self.sb.feature_incompat & EXT4_FEATURE_INCOMPAT_INLINE_DATA == 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "inline inode without ext4 inline_data feature",
+                ));
             }
             let mode = u16_le(&raw, 0x00);
             let ftype = mode & S_IFMT;
@@ -845,7 +1013,10 @@ impl<'a> Ext4Reader<'a> {
                 for (name, cino) in children {
                     if name == "lost+found" {
                         if let Some(FsNode {
-                            kind: FsNodeKind::Dir { children: lf_children },
+                            kind:
+                                FsNodeKind::Dir {
+                                    children: lf_children,
+                                },
                             metadata,
                             ..
                         }) = nodes.get(&cino)
@@ -876,22 +1047,26 @@ impl<'a> Ext4Reader<'a> {
         let mut backup_superblocks = Vec::new();
         for g in 1..self.sb.num_groups {
             if group_has_superblock(g, self.sb.feature_ro_compat) {
-                let blk = self.sb.first_data_block as u64 + g as u64 * self.sb.blocks_per_group as u64;
+                let blk =
+                    self.sb.first_data_block as u64 + g as u64 * self.sb.blocks_per_group as u64;
                 if blk < self.sb.blocks_count {
                     backup_superblocks.push(blk);
                 }
             }
         }
 
-        let metadata_loss = nodes.values().filter(|node| {
-            let expected_mode = match node.kind {
-                FsNodeKind::Dir { .. } => 0o755,
-                FsNodeKind::File { .. } => 0o644,
-                FsNodeKind::Symlink => return false,
-            };
-            let meta = node.metadata;
-            meta.mode != expected_mode || meta.uid != 0 || meta.gid != 0 || meta.xattrs
-        }).count();
+        let metadata_loss = nodes
+            .values()
+            .filter(|node| {
+                let expected_mode = match node.kind {
+                    FsNodeKind::Dir { .. } => 0o755,
+                    FsNodeKind::File { .. } => 0o644,
+                    FsNodeKind::Symlink => return false,
+                };
+                let meta = node.metadata;
+                meta.mode != expected_mode || meta.uid != 0 || meta.gid != 0 || meta.xattrs
+            })
+            .count();
 
         Ok(Ext4ScanResult {
             superblock: self.sb.clone(),

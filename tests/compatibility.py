@@ -72,7 +72,7 @@ def timestamp_and_path(root, forward):
     run("debugfs", "-w", "-R", f"set_inode_field /payload mtime @{future}", source)
     run("debugfs", "-w", "-R", f"set_inode_field /payload mtime_extra {(fraction << 2) | 1}", source)
     run("debugfs", "-w", "-R", "set_inode_field /payload atime_extra 0", source)
-    result = subprocess.run([forward, source, "--commit"], capture_output=True, timeout=30)
+    result = subprocess.run([forward, source, "--commit", "--verify-data"], capture_output=True, timeout=30)
     assert result.returncode == 0, result.stderr.decode()
     assert b"paths need long-path support" in result.stderr
     mount = directory / "mount"
@@ -101,6 +101,12 @@ def timestamp_and_path(root, forward):
         assert (mount / "CASE_2").read_bytes() == b"lower"
     finally:
         run("fusermount3", "-u", mount)
+    reverse = forward.with_name("ntfs-to-ext4")
+    restored = directory / "restored.ext4"
+    run(reverse, "--verify-data", source, restored)
+    info = run("debugfs", "-R", "stat /payload", restored)
+    assert f"mtime: 0x{future:08x}:{((fraction << 2) | 1):08x}".encode() in info, info
+    assert b"atime: 0xffffffff:00000000" in info, info
     print("Post-2038, pre-1970, subsecond, Unicode, occupied suffix, and long-path fixtures passed", flush=True)
 
 
@@ -211,6 +217,16 @@ def hibernation_and_reparse(root, reverse):
     print("Hibernation, damaged journal, clean shutdown, junction, and placeholder fixtures passed", flush=True)
 
 
+def reject_attached_images(reverse, source, directory):
+    loop = run("losetup", "--find", "--show", "--read-only", source).decode().strip()
+    try:
+        result = directory / "attached-output.img"
+        expect_error(reverse, source, result, message=b"source is attached to")
+        assert not result.exists()
+    finally:
+        run("losetup", "-d", loop)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=Path, required=True)
@@ -232,6 +248,7 @@ def main():
         mapped_permissions(root, reverse)
         hibernation_and_reparse(root, reverse)
         sync_failures(root, forward, reverse, ext4, ntfs)
+        reject_attached_images(reverse, ntfs, root)
 
 
 if __name__ == "__main__":

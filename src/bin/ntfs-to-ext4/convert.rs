@@ -4,10 +4,13 @@ use std::process::Command;
 use ext4_to_ntfs::filesystem_checks::{check_ext4, check_ntfs, check_ntfs_shutdown};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 
-use super::{input_error, mount::ReadOnlyMount, tree::check_tree, Options, MIB};
+use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
+
+use super::{input_error, metadata, tree::check_tree, Options, MIB};
 
 pub fn convert(options: Options) -> io::Result<()> {
     let source = LockedSource::open(options.source.canonicalize()?, false)?;
+    source.ensure_detached()?;
     let destination = absolute_filename(&options.destination)?;
     match destination.symlink_metadata() {
         Ok(_) => {
@@ -57,6 +60,12 @@ pub fn convert(options: Options) -> io::Result<()> {
         mkfs.arg("-L").arg(label);
     }
     run_tool(mkfs.arg(image.path()))?;
+    metadata::copy_and_verify(
+        source_mount.path(),
+        image.file(),
+        image.path(),
+        options.verify_data,
+    )?;
     source_mount.close()?;
 
     check_ext4(image.path())?;
