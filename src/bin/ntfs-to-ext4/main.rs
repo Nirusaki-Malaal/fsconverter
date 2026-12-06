@@ -13,13 +13,14 @@ mod tree;
 
 const MIB: u64 = 1024 * 1024;
 const USAGE: &str =
-    "Usage: ntfs-to-ext4 [--size-mib MIB] [--label NAME] [--] <source.ntfs.img> <new.ext4.img>";
+    "Usage: ntfs-to-ext4 [--size-mib MIB] [--label NAME] [--user-mapping FILE] [--] <source.ntfs.img> <new.ext4.img>";
 
 struct Options {
     source: PathBuf,
     destination: PathBuf,
     size_mib: Option<u64>,
     label: Option<String>,
+    user_mapping: Option<PathBuf>,
 }
 
 fn input_error(message: impl Into<String>) -> io::Error {
@@ -31,6 +32,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Option<Opt
     let mut paths = Vec::new();
     let mut size_mib = None;
     let mut label = None;
+    let mut user_mapping = None;
     let mut parse_flags = true;
 
     while let Some(arg) = args.next() {
@@ -57,6 +59,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Option<Opt
                     })?;
                 label = Some(value);
             }
+            (true, Some("--user-mapping")) if user_mapping.is_none() => {
+                let path = args
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| input_error("--user-mapping requires a mapping file"))?;
+                user_mapping = Some(path);
+            }
             (true, _) if arg.as_bytes().starts_with(b"-") => {
                 return Err(input_error(format!("unknown or repeated option {arg:?}")));
             }
@@ -72,6 +81,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Option<Opt
         destination,
         size_mib,
         label,
+        user_mapping,
     }))
 }
 

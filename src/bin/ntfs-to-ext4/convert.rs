@@ -1,7 +1,7 @@
 use std::io;
 use std::process::Command;
 
-use ext4_to_ntfs::filesystem_checks::{check_ext4, check_ntfs};
+use ext4_to_ntfs::filesystem_checks::{check_ext4, check_ntfs, check_ntfs_shutdown};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 
 use super::{input_error, mount::ReadOnlyMount, tree::check_tree, Options, MIB};
@@ -28,10 +28,15 @@ pub fn convert(options: Options) -> io::Result<()> {
         .checked_mul(MIB)
         .ok_or_else(|| input_error("destination image size exceeds the supported range"))?;
     check_ntfs(&source.path)?;
-    let mut source_mount = ReadOnlyMount::open(&source.path)?;
-    let entries = check_tree(source_mount.path())?;
-
     let image = StagedImage::new(destination.clone(), ".ntfs-to-ext4-")?;
+    check_ntfs_shutdown(&source, image.path())?;
+    let mut source_mount = ReadOnlyMount::open(&source.path, options.user_mapping.as_deref())?;
+    let entries = check_tree(source_mount.path())?;
+    if options.user_mapping.is_some() {
+        eprintln!("Using mapped Linux ownership and modes. Windows ACLs will not be copied.");
+    } else {
+        eprintln!("Using default Linux ownership and modes. Windows ACLs will not be copied.");
+    }
     image.file().set_len(size)?;
     let inode_count = (entries + 128).max(size / (16 * 1024));
     let mut mkfs = Command::new("mkfs.ext4");

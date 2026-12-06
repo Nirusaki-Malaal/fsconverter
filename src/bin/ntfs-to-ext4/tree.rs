@@ -5,11 +5,37 @@ use std::path::Path;
 
 use super::input_error;
 
+fn check_ntfs_entry(path: &Path, display: &Path) -> io::Result<()> {
+    // These flags describe Windows-specific data or behavior that mkfs.ext4 cannot copy.
+    const UNSUPPORTED: u32 = 0x0400 | 0x1000 | 0x4000 | 0x0040_0000; // Reparse, offline, encrypted, recall on access.
+    let attr = xattr::get(path, "system.ntfs_attrib")?.ok_or_else(|| {
+        input_error(format!(
+            "missing NTFS file attributes: {}",
+            display.display()
+        ))
+    })?;
+    let raw: [u8; 4] = attr.try_into().map_err(|_| {
+        input_error(format!(
+            "invalid NTFS file attributes: {}",
+            display.display()
+        ))
+    })?;
+    if u32::from_le_bytes(raw) & UNSUPPORTED != 0 {
+        return Err(input_error(format!(
+            "unsupported NTFS reparse point, offline placeholder, or encrypted entry: {}",
+            display.display()
+        )));
+    }
+    Ok(())
+}
+
 pub fn check_tree(root: &Path) -> io::Result<u64> {
     let mut pending = vec![root.to_path_buf()];
     let mut count = 0;
     let lost_and_found = root.join("lost+found");
     while let Some(path) = pending.pop() {
+        let display = path.strip_prefix(root).unwrap_or(&path);
+        check_ntfs_entry(&path, display)?;
         let kind = path.symlink_metadata()?.file_type();
         if !(kind.is_file() || kind.is_dir() || kind.is_symlink()) {
             return Err(input_error(format!(
@@ -33,7 +59,7 @@ pub fn check_tree(root: &Path) -> io::Result<u64> {
         {
             return Err(input_error(format!(
                 "alternate NTFS data streams require separate export: {}",
-                path.strip_prefix(root).unwrap_or(&path).display()
+                display.display()
             )));
         }
 
