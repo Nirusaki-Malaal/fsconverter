@@ -1,0 +1,14 @@
+[package]
+name = "ext4-to-ntfs"
+version = "0.1.0"
+edition = "2021"
+default-run = "ext4-to-ntfs"
+description = "Zero-copy in-place ext4 to NTFS 3.1 converter in 100% pure safe Rust"
+
+[profile.release]
+opt-level = 3
+lto = true
+
+[dependencies]
+tempfile = "3"
+xattr = "1"
