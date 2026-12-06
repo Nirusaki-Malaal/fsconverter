@@ -3,10 +3,10 @@ use std::io;
 use crate::ext4::{FsNode, BLOCK_SIZE};
 use crate::ntfs_format::{
     assemble_mft_record, build_i30_index, build_non_resident_attr, build_resident_attr,
-    build_standard_info, encode_runlist, get_u16, get_u32, str_to_utf16, unix_to_ntfs_time,
-    DirIndexItem, UpCaseTable, AT_BITMAP, AT_FILE_NAME, AT_INDEX_ALLOCATION, AT_INDEX_ROOT,
-    AT_STANDARD_INFORMATION, CLUSTER_SIZE, FILE_ATTR_DIRECTORY, MFT_ATTRS_OFFSET, MFT_RECORD_SIZE,
-    MFT_REC_IN_USE, MFT_REC_IS_DIRECTORY,
+    build_standard_info, encode_runlist, get_u16, get_u32, put_u64, str_to_utf16,
+    unix_to_ntfs_time, DirIndexItem, UpCaseTable, AT_BITMAP, AT_FILE_NAME, AT_INDEX_ALLOCATION,
+    AT_INDEX_ROOT, AT_STANDARD_INFORMATION, CLUSTER_SIZE, FILE_ATTR_DIRECTORY, MFT_ATTRS_OFFSET,
+    MFT_RECORD_SIZE, MFT_REC_IN_USE, MFT_REC_IS_DIRECTORY,
 };
 
 use super::disk::SafeDiskWriter;
@@ -32,7 +32,19 @@ pub(super) fn build_record(
             .map(|a| get_u16(a, 14))
             .max()
             .unwrap_or(2);
-        (root_base_attrs.to_vec(), max_id + 1, 1u16)
+        let mut attrs = root_base_attrs.to_vec();
+        for attr in &mut attrs {
+            let times_offset = match get_u32(attr, 0) {
+                AT_STANDARD_INFORMATION => 0,
+                AT_FILE_NAME => 8,
+                _ => continue,
+            };
+            let value = usize::from(get_u16(attr, 20));
+            for (i, ticks) in [cr, mt, ct, at].into_iter().enumerate() {
+                put_u64(attr, value + times_offset + 8 * i, ticks);
+            }
+        }
+        (attrs, max_id + 1, 1u16)
     } else {
         let si_attr = build_resident_attr(
             AT_STANDARD_INFORMATION,

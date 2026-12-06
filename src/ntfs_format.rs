@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::ext4::ExtentRun;
+use crate::ext4::{ExtentRun, InodeTime};
 
 pub const CLUSTER_SIZE: usize = 4096;
 pub const MFT_RECORD_SIZE: usize = 1024;
@@ -48,10 +48,10 @@ pub fn make_mft_ref(mft_no: u64, seq: u16) -> u64 {
 }
 
 #[inline]
-pub fn unix_to_ntfs_time(unix_secs: i64) -> u64 {
-    let secs = unix_secs.max(0) as u64;
-    secs.saturating_add(11_644_473_600u64)
-        .saturating_mul(10_000_000u64)
+pub fn unix_to_ntfs_time(time: InodeTime) -> u64 {
+    let ticks = (i128::from(time.seconds) + 11_644_473_600) * 10_000_000
+        + i128::from(time.nanos / 100);
+    ticks.clamp(0, i128::from(u64::MAX)) as u64
 }
 
 #[inline]

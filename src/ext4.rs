@@ -7,6 +7,10 @@ use std::os::unix::fs::FileExt;
 
 use crate::bitmap::BitSet;
 
+mod inode_metadata;
+use inode_metadata::{read_posix_metadata, read_times, PosixMetadata};
+pub use inode_metadata::InodeTime;
+
 pub const BLOCK_SIZE: u64 = 4096;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_ROOT_INO: u32 = 2;
@@ -62,11 +66,12 @@ pub enum FsNodeKind {
 
 #[derive(Debug, Clone)]
 pub struct FsNode {
-    pub atime: i64,
-    pub mtime: i64,
-    pub ctime: i64,
-    pub crtime: i64,
+    pub atime: InodeTime,
+    pub mtime: InodeTime,
+    pub ctime: InodeTime,
+    pub crtime: InodeTime,
     pub kind: FsNodeKind,
+    metadata: PosixMetadata,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +111,7 @@ pub struct Ext4ScanResult {
     /// Block numbers of ext4 backup superblocks to scrub after writing the boot record.
     pub backup_superblocks: Vec<u64>,
     pub skipped_special: usize,
+    pub metadata_loss: usize,
 }
 
 #[inline]
@@ -778,15 +784,7 @@ impl<'a> Ext4Reader<'a> {
             };
             let file_size = size_lo | (size_hi << 32);
 
-            let atime = i32_le(&raw, 0x08) as i64;
-            let ctime = i32_le(&raw, 0x0C) as i64;
-            let mtime = i32_le(&raw, 0x10) as i64;
-            let crtime = if raw.len() >= 0x94 {
-                let cr = i32_le(&raw, 0x90) as i64;
-                if cr > 0 { cr } else { mtime }
-            } else {
-                mtime
-            };
+            let times = read_times(&raw)?;
 
             let kind = match ftype {
                 S_IFDIR => {
@@ -830,11 +828,12 @@ impl<'a> Ext4Reader<'a> {
             nodes.insert(
                 ino,
                 FsNode {
-                    atime,
-                    mtime,
-                    ctime,
-                    crtime,
+                    atime: times.accessed,
+                    mtime: times.modified,
+                    ctime: times.changed,
+                    crtime: times.created,
                     kind,
+                    metadata: read_posix_metadata(&raw)?,
                 },
             );
         }
@@ -847,10 +846,16 @@ impl<'a> Ext4Reader<'a> {
                     if name == "lost+found" {
                         if let Some(FsNode {
                             kind: FsNodeKind::Dir { children: lf_children },
+                            metadata,
                             ..
                         }) = nodes.get(&cino)
                         {
-                            if lf_children.is_empty() {
+                            if lf_children.is_empty()
+                                && metadata.mode == 0o700
+                                && metadata.uid == 0
+                                && metadata.gid == 0
+                                && !metadata.xattrs
+                            {
                                 nodes.remove(&cino);
                                 continue;
                             }
@@ -878,6 +883,16 @@ impl<'a> Ext4Reader<'a> {
             }
         }
 
+        let metadata_loss = nodes.values().filter(|node| {
+            let expected_mode = match node.kind {
+                FsNodeKind::Dir { .. } => 0o755,
+                FsNodeKind::File { .. } => 0o644,
+                FsNodeKind::Symlink => return false,
+            };
+            let meta = node.metadata;
+            meta.mode != expected_mode || meta.uid != 0 || meta.gid != 0 || meta.xattrs
+        }).count();
+
         Ok(Ext4ScanResult {
             superblock: self.sb.clone(),
             dev_bytes: self.dev_bytes,
@@ -886,6 +901,7 @@ impl<'a> Ext4Reader<'a> {
             nodes,
             backup_superblocks,
             skipped_special,
+            metadata_loss,
         })
     }
 }

@@ -16,7 +16,15 @@ use std::process;
 use std::time::Instant;
 
 use crate::converter::{convert_ext4_to_ntfs, ConversionReport};
-use crate::ext4::Ext4Reader;
+use crate::ext4::{Ext4Reader, FsNodeKind};
+
+enum ConversionMode {
+    DryRun,
+    Commit {
+        allow_skipped: bool,
+        allow_lossy_metadata: bool,
+    },
+}
 
 fn usage() {
     eprintln!(
@@ -30,6 +38,7 @@ fn usage() {
            --temp-dir DIR   Directory for temporary sparse mkfs.ntfs template (default: /tmp)\n\
            --commit         Validate a staged copy and replace an offline regular image file\n\
            --allow-skipped  Permit committing when symlinks or special files would be omitted\n\
+           --allow-lossy-metadata  Permit discarding extended attributes and non-default POSIX metadata\n\
                             (Without --commit, the source is opened read-only.)\n"
     );
 }
@@ -68,12 +77,14 @@ fn run() -> io::Result<()> {
     let mut temp_dir = PathBuf::from("/tmp");
     let mut commit = false;
     let mut allow_skipped = false;
+    let mut allow_lossy_metadata = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--commit" => commit = true,
             "--allow-skipped" => allow_skipped = true,
+            "--allow-lossy-metadata" => allow_lossy_metadata = true,
             "--dry-run" => commit = false,
             "--label" => {
                 i += 1;
@@ -119,22 +130,29 @@ fn run() -> io::Result<()> {
     let t0 = Instant::now();
     let report = if commit {
         forward_image::commit(&target_path, |file, size| {
-            let report = convert_image(file, size, &target_path, &label, &temp_dir, false)?;
-            if !allow_skipped && (report.symlinks_skipped > 0 || report.special_files_skipped > 0) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "conversion would omit {} symlinks and {} special files. Pass --allow-skipped to permit this",
-                        report.symlinks_skipped, report.special_files_skipped
-                    ),
-                ));
-            }
-            Ok(report)
+            convert_image(
+                file,
+                size,
+                &target_path,
+                &label,
+                &temp_dir,
+                ConversionMode::Commit {
+                    allow_skipped,
+                    allow_lossy_metadata,
+                },
+            )
         })?
     } else {
         let mut file = File::open(&target_path)?;
         let dev_bytes = file.seek(SeekFrom::End(0))?;
-        convert_image(&file, dev_bytes, &target_path, &label, &temp_dir, true)?
+        convert_image(
+            &file,
+            dev_bytes,
+            &target_path,
+            &label,
+            &temp_dir,
+            ConversionMode::DryRun,
+        )?
     };
     print_report(report, t0);
     Ok(())
@@ -146,8 +164,9 @@ fn convert_image(
     target_path: &PathBuf,
     label: &str,
     temp_dir: &std::path::Path,
-    dry_run: bool,
+    mode: ConversionMode,
 ) -> io::Result<ConversionReport> {
+    let dry_run = matches!(mode, ConversionMode::DryRun);
     if dev_bytes < 4 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -189,6 +208,46 @@ fn convert_image(
         );
         reader.scan()?
     };
+
+    if let ConversionMode::Commit {
+        allow_skipped: false,
+        ..
+    } = mode
+    {
+        let symlinks = scan
+            .nodes
+            .values()
+            .filter(|node| matches!(node.kind, FsNodeKind::Symlink))
+            .count();
+        if symlinks > 0 || scan.skipped_special > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "conversion would omit {symlinks} symlinks and {} special files. Pass --allow-skipped to permit this",
+                    scan.skipped_special
+                ),
+            ));
+        }
+    }
+    if scan.metadata_loss > 0 {
+        let message = format!(
+            "{} inodes have extended attributes or non-default POSIX ownership or modes",
+            scan.metadata_loss
+        );
+        if matches!(
+            mode,
+            ConversionMode::Commit {
+                allow_lossy_metadata: false,
+                ..
+            }
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{message}. Pass --allow-lossy-metadata to permit conversion"),
+            ));
+        }
+        eprintln!("WARNING: {message}. NTFS output will omit those metadata");
+    }
 
     let free_ext4_clusters = scan.ext4_free_map.count_ones();
     let data_clusters = scan.data_map.count_ones();
@@ -243,6 +302,12 @@ fn print_report(report: ConversionReport, started: Instant) {
         format_mib(report.free_clusters_after * 4096),
         format_mib(report.total_clusters * 4096)
     );
+    if report.windows_long_paths > 0 {
+        eprintln!(
+            "WARNING: {} paths need long-path support in Windows applications",
+            report.windows_long_paths
+        );
+    }
     if !report.renames.is_empty() {
         println!("  Sanitized filenames ({}):", report.renames.len());
         for (old, new) in report.renames.iter().take(20) {

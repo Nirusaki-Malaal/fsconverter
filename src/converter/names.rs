@@ -154,6 +154,61 @@ pub(super) fn build_directory_entries(
     }
 }
 
+/// Validate full lengths after renaming, using UTF-16 units rather than bytes.
+pub(super) fn audit_path_lengths(
+    entries: &DirectoryEntries,
+    ext4_to_mft: &HashMap<u32, (u64, u16)>,
+) -> io::Result<usize> {
+    const LEGACY_RELATIVE_LIMIT: usize = 256; // Drive prefix and terminating NUL take four units.
+    const EXTENDED_RELATIVE_LIMIT: usize = 32_760; // Reserve the extended drive prefix and NUL.
+    let directories: HashMap<_, _> = entries
+        .indexes
+        .keys()
+        .map(|&ino| {
+            let (mft, seq) = ext4_to_mft[&ino];
+            (make_mft_ref(mft, seq), ino)
+        })
+        .collect();
+
+    let mut pending = vec![(EXT4_ROOT_INO, 0)];
+    let mut visited = HashSet::new();
+    let mut long_paths = 0;
+    while let Some((inode, prefix_units)) = pending.pop() {
+        if !visited.insert(inode) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 directory has multiple parents or a cycle",
+            ));
+        }
+        let items = entries.indexes.get(&inode).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing root directory in ext4 image",
+            )
+        })?;
+        for entry in items {
+            let units = prefix_units + usize::from(inode != EXT4_ROOT_INO) + entry.name_utf16.len();
+            if units > EXTENDED_RELATIVE_LIMIT {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "NTFS path exceeds the Windows extended path limit at {}",
+                        String::from_utf16_lossy(&entry.name_utf16)
+                    ),
+                ));
+            }
+            long_paths += usize::from(units > LEGACY_RELATIVE_LIMIT);
+            if let Some(&child) = directories.get(&entry.child_ref) {
+                // The template index may include a self-reference to the volume root.
+                if inode != EXT4_ROOT_INO || child != EXT4_ROOT_INO {
+                    pending.push((child, units));
+                }
+            }
+        }
+    }
+    Ok(long_paths)
+}
+
 pub(super) fn promote_small_files(
     scan: &mut Ext4ScanResult,
     ordered_ext4_inos: &[u32],
@@ -219,4 +274,46 @@ pub(super) fn promote_small_files(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_legacy_and_extended_windows_path_lengths() {
+        let root = EXT4_ROOT_INO;
+        let mut directories = DirectoryEntries {
+            renames: Vec::new(),
+            filenames: HashMap::new(),
+            indexes: HashMap::new(),
+        };
+        let mut references = HashMap::new();
+        for inode in root..root + 3 {
+            references.insert(inode, (u64::from(inode), 1));
+            let item = DirIndexItem {
+                child_ref: make_mft_ref(u64::from(inode + 1), 1),
+                fn_value: Vec::new(),
+                name_utf16: vec![b'x' as u16; 255],
+            };
+            directories.indexes.insert(inode, vec![item]);
+        }
+        assert_eq!(audit_path_lengths(&directories, &references).unwrap(), 2);
+
+        for inode in root + 3..root + 130 {
+            references.insert(inode, (u64::from(inode), 1));
+            let item = DirIndexItem {
+                child_ref: make_mft_ref(u64::from(inode + 1), 1),
+                fn_value: Vec::new(),
+                name_utf16: vec![b'x' as u16; 255],
+            };
+            directories.indexes.insert(inode, vec![item]);
+        }
+        assert_eq!(
+            audit_path_lengths(&directories, &references)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
 }
