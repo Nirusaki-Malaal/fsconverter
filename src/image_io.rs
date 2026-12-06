@@ -148,14 +148,24 @@ impl StagedImage {
 
     pub fn publish(self, source: &LockedSource, replace_source: bool) -> io::Result<()> {
         self.verify_named_file()?;
-        self.file().sync_all()?;
+        self.file().sync_all().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("could not sync staged image before publication: {err}"),
+            )
+        })?;
         let staging_dir = File::open(self.directory.path())?;
         staging_dir.sync_all()?;
         if replace_source {
             // Establish a durable old image and directory entry before the rename.
             source.file.sync_all()?;
         }
-        self.parent.sync_all()?;
+        self.parent.sync_all().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("could not sync destination directory before publication: {err}"),
+            )
+        })?;
         source.verify_unchanged()?;
 
         let Self {
@@ -179,7 +189,9 @@ impl StagedImage {
                 ),
             )
         })?;
-        staging_dir.sync_all()?;
+        staging_dir.sync_all().map_err(|err| {
+            io::Error::new(err.kind(), format!("image published and destination synced, but staging directory sync failed: {err}"))
+        })?;
         Ok(())
     }
 }

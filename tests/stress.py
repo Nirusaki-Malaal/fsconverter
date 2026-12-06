@@ -34,9 +34,10 @@ def sparse_image(path, mib):
         image.truncate(mib * 1024 * 1024)
 
 
-def make_ext4(path, tree, mib, minimum_inodes=1024):
+def make_ext4(path, tree, mib, minimum_inodes=1024, copy_xattrs=False):
     sparse_image(path, mib)
-    run("mkfs.ext4", "-q", "-b", "4096", "-m", "0", "-N", str(minimum_inodes), "-d", tree, path)
+    options = [] if copy_xattrs else ["-E", "no_copy_xattrs"]
+    run("mkfs.ext4", "-q", "-b", "4096", "-m", "0", "-N", str(minimum_inodes), *options, "-d", tree, path)
 
 
 def make_ntfs(path, mount, entries, streams=False):
