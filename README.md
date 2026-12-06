@@ -2,22 +2,24 @@
 
 ## NTFS to ext4
 
-Build the reverse converter on Linux with Rust 1.89 or newer. It requires `ntfs-3g`, `fusermount3`, and e2fsprogs with support for `mkfs.ext4 -d` and `-E no_copy_xattrs`. The process needs permission to mount an NTFS image through FUSE. Depending on the system, this may require running the built binary with `sudo`.
+Build the reverse converter on Linux with Rust 1.89 or newer. It requires `ntfs-3g`, `ntfsinfo`, `ntfsfix`, `fusermount3`, and e2fsprogs with support for `mkfs.ext4 -d` and `-E no_copy_xattrs`. The process needs permission to mount an NTFS image through FUSE. Depending on the system, this may require running the built binary with `sudo`.
 
 ```bash
 cargo build --release --locked --bin ntfs-to-ext4
 ./target/release/ntfs-to-ext4 source.ntfs.img converted.ext4.img
 ```
 
-The source must be a regular image of a single NTFS volume. Keep it offline and unchanged during conversion. The converter mounts it read-only and publishes a new ext4 image after `e2fsck -fn` succeeds. If the destination exists, the command fails. Use `--size-mib` to override the default size of the source image rounded up to MiB, plus 12.5% rounded up and 64 MiB. Compressed NTFS data may need extra room after decompression. Use `--label` to supply an ext4 label of up to 16 bytes.
+The source must be a regular image of a single NTFS volume. Keep it offline and unchanged during conversion. The converter checks NTFS volume flags and runs `ntfsfix -n` before mounting read-only and publishes a new ext4 image after `e2fsck -fn` succeeds. If the destination exists, the command fails. Use `--size-mib` to override the default size of the source image rounded up to MiB, plus 12.5% rounded up and 64 MiB. Compressed NTFS data may need extra room after decompression. Use `--label` to supply an ext4 label of up to 16 bytes.
 
 The converter copies the file tree exposed by ntfs-3g, including regular files, directories, hard links, and symlinks exposed by the driver. It can preserve sparse storage. Windows ACLs, ownership, and NTFS-specific metadata do not carry over. Linux file permissions and ownership come from the mount and formatting tools. The converter rejects detected alternate data streams, special files, and names that exceed ext4's filename limit.
 
 ## ext4 to NTFS
 
-The forward converter requires 4 KiB ext4 blocks and `mkfs.ntfs`. With `--commit`, it also uses GNU `cp` and `ntfsfix`. It skips symlinks and special files. Names with Windows-reserved characters, trailing dots or spaces, reserved device names, and NTFS case collisions receive deterministic new names. Legal names take priority, and the converter keeps names within 255 UTF-16 units. It rejects input with invalid UTF-8 filenames or more than 1,024 names for one inode before publishing.
+The forward converter requires 4 KiB ext4 blocks and `mkfs.ntfs`. With `--commit`, it also uses `e2fsck`, GNU `cp`, `ntfsinfo`, and `ntfsfix`. It skips symlinks and special files. Names with Windows-reserved characters, trailing dots or spaces, reserved device names, and NTFS case collisions receive deterministic new names. Legal names take priority, and the converter keeps names within 255 UTF-16 units. It rejects input with invalid UTF-8 filenames or more than 1,024 names for one inode before publishing.
 
-Start with the default read-only scan. Commit takes an exclusive advisory lock, copies or reflinks the source to a private sibling directory, converts the copy, checks it with `ntfsfix -n`, and flushes the image before replacing the original pathname. It flushes the parent directory before reporting success. A commit requires an offline regular image with one hard link. Raw block devices are available for dry runs. Staging can require space for another image.
+Start with the default read-only scan. Commit takes an exclusive advisory lock, runs `e2fsck -fn` on the source, copies or reflinks it to a private sibling directory, converts the copy, checks its NTFS volume flags and runs `ntfsfix -n`, and flushes the image before replacing the original pathname. It flushes the parent directory before reporting success. A commit requires an offline regular image with one hard link. Raw block devices are available for dry runs. Staging can require space for another image.
+
+The Linux NTFS checks cover basic NTFS structures. Windows `chkdsk` can perform a more complete NTFS check.
 
 Both tools require a local destination filesystem that supports atomic rename and durable file and directory sync. Shut down and detach any VM, loop device, or other writer using the source image first. The advisory locks coordinate these converters. Other applications can still ignore them. A forced stop can leave an unpublished temporary image or a read-only FUSE mount. When no converter is running, unmount any leftover `ntfs-to-ext4-*` mount with `fusermount3 -u`, then remove its temporary directory and any abandoned `.ext4-to-ntfs-*` or `.ntfs-to-ext4-*` staging directories.
 

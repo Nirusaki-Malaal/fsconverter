@@ -1,6 +1,7 @@
 use std::io;
 use std::process::Command;
 
+use ext4_to_ntfs::filesystem_checks::{check_ext4, check_ntfs};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 
 use super::{input_error, mount::ReadOnlyMount, tree::check_tree, Options, MIB};
@@ -26,6 +27,7 @@ pub fn convert(options: Options) -> io::Result<()> {
     let size = size_mib
         .checked_mul(MIB)
         .ok_or_else(|| input_error("destination image size exceeds the supported range"))?;
+    check_ntfs(&source.path)?;
     let mut source_mount = ReadOnlyMount::open(&source.path)?;
     let entries = check_tree(source_mount.path())?;
 
@@ -52,7 +54,7 @@ pub fn convert(options: Options) -> io::Result<()> {
     run_tool(mkfs.arg(image.path()))?;
     source_mount.close()?;
 
-    run_tool(Command::new("e2fsck").args(["-f", "-n"]).arg(image.path()))?;
+    check_ext4(image.path())?;
     image.publish(&source, false)?;
     println!("Created {} ({size_mib} MiB)", destination.display());
     Ok(())
