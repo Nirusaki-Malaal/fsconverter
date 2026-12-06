@@ -92,6 +92,15 @@ def timestamp_and_path(root, forward):
         assert (mount / nested.relative_to(tree) / "file").read_bytes() == b"deep data"
     finally:
         run("fusermount3", "-u", mount)
+    info = run("ntfsinfo", "-v", "-F", "/Case", source)
+    assert b"Namespace:" in info and b"Win32" in info, info
+    run("lowntfs-3g", "-o", "ro,ignore_case", source, mount)
+    try:
+        assert (mount / "CASE").read_bytes() == b"upper"
+        assert (mount / "CASE_1").read_bytes() == b"occupied suffix"
+        assert (mount / "CASE_2").read_bytes() == b"lower"
+    finally:
+        run("fusermount3", "-u", mount)
     print("Post-2038, pre-1970, subsecond, Unicode, occupied suffix, and long-path fixtures passed", flush=True)
 
 
