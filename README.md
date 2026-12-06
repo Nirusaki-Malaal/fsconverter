@@ -26,3 +26,14 @@ Both tools require a local destination filesystem that supports atomic rename an
 ```bash
 cargo run --release --locked --bin ext4-to-ntfs -- source.ext4.img
 ```
+
+## Stress tests
+
+Run against release binaries on a Linux system that can mount test NTFS images with FUSE. The suite needs Python 3.11 or later, the converter dependencies above, and `ntfsresize`, `ntfscat`, `mkntfs`, and `debugfs`.
+
+```bash
+cargo build --release --locked
+python3 tests/stress.py --binaries target/release
+```
+
+Use `--workers`, `--rounds`, `--interruptions`, and `--files` to scale the tests. Pass `--files 0` for race, interruption, and input-validation checks without building the large fixture. Use `--work-dir` to select a local filesystem with room for the test images.
