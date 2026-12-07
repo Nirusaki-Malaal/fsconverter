@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::filesystems::ext4::{InodeTime, InodeTimes};
+use crate::metadata::{InodeTime, InodeTimes};
 
 const EPOCH_DELTA: i64 = 11_644_473_600;
 const TICKS_PER_SECOND: u64 = 10_000_000;

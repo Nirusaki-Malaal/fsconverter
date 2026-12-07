@@ -7,12 +7,13 @@ use std::os::unix::fs::FileExt;
 
 use crate::image::bitmap::BitSet;
 use crate::image::checks::require_clean_ext4_superblock;
+use crate::metadata::PosixMetadata;
 
 mod dos_xattr;
 mod inode_metadata;
 pub mod timestamp_edit;
-use inode_metadata::{inode_extra_end, read_posix_metadata, read_times, PosixMetadata};
-pub use inode_metadata::{InodeTime, InodeTimes};
+pub use crate::metadata::{InodeTime, InodeTimes};
+use inode_metadata::{inode_extra_end, read_posix_metadata, read_times};
 
 pub const BLOCK_SIZE: u64 = 4096;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;

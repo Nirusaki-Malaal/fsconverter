@@ -7,19 +7,17 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::adapters::{btrfs, ext4, ntfs, Filesystem, Route};
+use crate::engine::ext4_to_ntfs::{self, ConversionMode};
 use crate::filesystems::ext4::{
     BLOCK_SIZE, EXT4_FEATURE_INCOMPAT_EA_INODE, EXT4_FEATURE_INCOMPAT_INLINE_DATA,
     EXT4_FEATURE_RO_COMPAT_BIGALLOC,
 };
-use crate::image::checks::{
-    ext4_quota_features, read_label, Ext4Layout, EXT4_RO_COMPAT_QUOTA,
-};
+use crate::filesystems::ntfs::mount::ReadOnlyMount;
+use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
+use crate::image::checks::{ext4_quota_features, read_label, Ext4Layout, EXT4_RO_COMPAT_QUOTA};
 use crate::image::io::{
     absolute_filename, capture, copy_image, run_tool, LockedSource, StagedImage,
 };
-use crate::engine::ext4_to_ntfs::{self, ConversionMode};
-use crate::filesystems::ntfs::mount::ReadOnlyMount;
-use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
 
 use super::mount::LoopMount;
 use super::{invalid, Options};
@@ -376,7 +374,7 @@ fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
     btrfs::ensure_no_subvolumes(source)?;
     let to_ntfs = options.destination == Filesystem::Ntfs;
     if to_ntfs {
-        ntfs::plan_mounted_export(source, options.allow_skipped)?;
+        check_ntfs_entries(source, options.allow_skipped)?;
     }
     super::protection::check_btrfs_flags(source, to_ntfs, options.allow_lossy_metadata)?;
     if to_ntfs && !options.allow_lossy_metadata {
@@ -384,6 +382,35 @@ fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
     }
     super::timestamps::preflight(source, options.destination)?;
     Ok(())
+}
+
+fn check_ntfs_entries(root: &Path, allow_skipped: bool) -> io::Result<()> {
+    let mut plan = ntfs::ExportPlan::default();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in dir.read_dir()? {
+            let entry = entry?;
+            let path = entry.path();
+            let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+            ntfs::check_filename(&entry.file_name(), relative)?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_symlink() {
+                plan.omitted.symlinks += 1;
+            } else if kind.is_file() {
+                if !ntfs::accepts_link_count(entry.metadata()?.nlink()) {
+                    return Err(invalid(format!(
+                        "{relative:?} exceeds the NTFS hard-link limit of {}",
+                        ntfs::MAX_LINK_NAMES
+                    )));
+                }
+            } else {
+                plan.omitted.special += 1;
+            }
+        }
+    }
+    plan.check_omissions(allow_skipped, io::ErrorKind::InvalidInput)
 }
 
 fn btrfs_to_other(

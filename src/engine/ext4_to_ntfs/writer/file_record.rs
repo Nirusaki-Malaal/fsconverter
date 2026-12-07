@@ -1,6 +1,5 @@
 use std::io;
 
-use crate::filesystems::ext4::{ExtentRun, FsNode, BLOCK_SIZE};
 use super::super::format::{
     assemble_mft_record, build_attrlist_entry, build_non_resident_attr, build_resident_attr,
     build_standard_info, encode_runlist, make_mft_ref, resident_attr_size, split_runlist_chunks,
@@ -8,11 +7,12 @@ use super::super::format::{
     AT_STANDARD_INFORMATION, FILE_ATTR_ARCHIVE, FILE_ATTR_SPARSE_FILE, MFT_ATTRS_OFFSET,
     MFT_END_ATTR_SIZE, MFT_RECORD_SIZE, MFT_REC_IN_USE,
 };
+use crate::adapters::ntfs::{accepts_link_count, MAX_LINK_NAMES};
+use crate::filesystems::ext4::{ExtentRun, FsNode, BLOCK_SIZE};
 
 use super::disk::SafeDiskWriter;
 
 type Record = [u8; MFT_RECORD_SIZE];
-use crate::adapters::ntfs::MAX_LINK_NAMES;
 const ATTR_SPACE: usize = MFT_RECORD_SIZE - MFT_ATTRS_OFFSET - MFT_END_ATTR_SIZE;
 
 pub(super) struct FileData<'a> {
@@ -169,7 +169,7 @@ pub(super) fn write_record(
     names: &[Vec<u8>],
     data: FileData<'_>,
 ) -> io::Result<FileRecordStats> {
-    if names.len() as u64 > MAX_LINK_NAMES {
+    if !accepts_link_count(names.len() as u64) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(

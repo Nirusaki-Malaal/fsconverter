@@ -5,11 +5,11 @@ mod names;
 use std::io;
 use std::path::Path;
 
-use crate::filesystems::ext4::InodeTime;
-use crate::image::checks as filesystem_checks;
 use crate::filesystems::ntfs::times as ntfs_times;
+use crate::image::checks as filesystem_checks;
+use crate::metadata::InodeTime;
 
-pub use export::{plan_ext4_export, plan_mounted_export};
+pub(crate) use export::{check_filename, ExportPlan};
 pub use import::{open_import, Import};
 pub use names::sanitize_dir_names;
 
@@ -28,6 +28,10 @@ pub(super) fn accepts_timestamp(time: InodeTime) -> bool {
 }
 
 pub const MAX_LINK_NAMES: u64 = 1024;
+
+pub(crate) fn accepts_link_count(links: u64) -> bool {
+    links <= MAX_LINK_NAMES
+}
 
 /// Whether the NTFS writer would lose the Linux mode or ownership.
 pub fn loses_posix_permissions(

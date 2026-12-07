@@ -4,7 +4,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::adapters::ntfs::loses_posix_permissions;
+use crate::adapters::ntfs::ExportPlan;
+use crate::metadata::{PosixEntry, PosixMetadata};
 
 use rustix::fs::{ioctl_getflags, ioctl_setflags, open, IFlags, Mode, OFlags};
 
@@ -89,7 +90,7 @@ pub fn check_btrfs_flags(source: &Path, to_ntfs: bool, allow_loss: bool) -> io::
     let mut reported_verity = false;
     let mut reported_compression = false;
     let mut seen = HashSet::new();
-    let mut lost = 0;
+    let mut plan = ExportPlan::default();
     visit_flags(source, |path, metadata, flags| {
         if flags.contains(VERITY) && !reported_verity {
             confirm_loss(
@@ -120,29 +121,21 @@ pub fn check_btrfs_flags(source: &Path, to_ntfs: bool, allow_loss: bool) -> io::
             )));
         }
         if to_ntfs && !allow_loss && seen.insert(metadata.ino()) {
-            let mode = (metadata.mode() & 0o7777) as u16;
-            let recovery = path == Path::new("lost+found");
-            if flags.intersects(PRESERVED)
-                || loses_posix_permissions(
-                    mode,
-                    metadata.uid(),
-                    metadata.gid(),
-                    metadata.is_dir(),
-                    recovery,
-                )
-                || has_exported_xattrs(&source.join(path))?
-            {
-                lost += 1;
-            }
+            plan.record_posix(PosixEntry {
+                metadata: PosixMetadata {
+                    mode: (metadata.mode() & 0o7777) as u16,
+                    uid: metadata.uid(),
+                    gid: metadata.gid(),
+                    xattrs: has_exported_xattrs(&source.join(path))?,
+                    nonportable_flags: flags.intersects(PRESERVED),
+                },
+                directory: metadata.is_dir(),
+                recovery_directory: path == Path::new("lost+found"),
+            });
         }
         Ok(())
     })?;
-    if lost > 0 {
-        return Err(super::invalid(format!(
-            "{lost} inodes have extended attributes or non-default POSIX ownership, modes, or inode protection flags. Pass --allow-lossy-metadata to permit conversion"
-        )));
-    }
-    Ok(())
+    plan.check_metadata(allow_loss, io::ErrorKind::InvalidInput)
 }
 
 fn has_exported_xattrs(path: &Path) -> io::Result<bool> {

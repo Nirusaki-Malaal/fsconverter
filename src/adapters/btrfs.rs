@@ -2,8 +2,8 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use crate::filesystems::ext4::InodeTime;
 use crate::image::io::{capture, run_tool};
+use crate::metadata::InodeTime;
 
 pub(super) const MAX_NAME_BYTES: usize = 255;
 

@@ -13,6 +13,8 @@ use std::time::Instant;
 use self::writer::convert_ext4_to_ntfs;
 use crate::adapters::{ext4 as ext4_adapter, ntfs, Filesystem};
 use crate::filesystems::ext4::FsNodeKind;
+use crate::image::checks::ext4_quota_features;
+use crate::metadata::OmittedEntries;
 
 use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
 
@@ -168,7 +170,23 @@ fn convert_image(
             ..
         } => (allow_skipped, allow_lossy_metadata),
     };
-    ntfs::plan_ext4_export(&scan, allow_skipped, allow_lossy_metadata)?;
+    let mut plan = ntfs::ExportPlan::default();
+    plan.omitted = OmittedEntries {
+        symlinks: scan
+            .nodes
+            .values()
+            .filter(|node| matches!(node.kind, FsNodeKind::Symlink))
+            .count(),
+        special: scan.skipped_special,
+    };
+    plan.check_omissions(allow_skipped, io::ErrorKind::Unsupported)?;
+    plan.volume_features = ext4_quota_features(scan.superblock.feature_ro_compat);
+    plan.preallocated_files = scan.preallocated_files;
+    plan.verity_files = scan.verity_files;
+    for entry in ext4_adapter::posix_entries(&scan)? {
+        plan.record_posix(entry);
+    }
+    plan.check_metadata(allow_lossy_metadata, io::ErrorKind::Unsupported)?;
     let label = ntfs::export_label(label, &scan.superblock.volume_label).to_owned();
     Filesystem::Ntfs.validate_label(&label)?;
 

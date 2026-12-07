@@ -4,6 +4,7 @@ pub mod adapters;
 pub mod engine;
 pub mod filesystems;
 pub mod image;
+mod metadata;
 
 // Keep existing library imports valid after moving the implementations.
 pub use engine::ext4_to_ntfs as ntfs_conversion;

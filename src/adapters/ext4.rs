@@ -67,3 +67,34 @@ pub fn format(
     }
     run_tool(mkfs.arg(image))
 }
+
+/// Read each ext4 inode once and report POSIX metadata independent of the destination.
+pub(crate) fn posix_entries(
+    scan: &crate::filesystems::ext4::Ext4ScanResult,
+) -> io::Result<impl Iterator<Item = crate::metadata::PosixEntry> + '_> {
+    use crate::filesystems::ext4::{FsNodeKind, EXT4_ROOT_INO};
+    use crate::metadata::PosixEntry;
+
+    let Some(FsNodeKind::Dir { children }) = scan.nodes.get(&EXT4_ROOT_INO).map(|node| &node.kind)
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ext4 root directory",
+        ));
+    };
+    let recovery_inode = children
+        .iter()
+        .find_map(|(name, inode)| (name == "lost+found").then_some(*inode));
+    Ok(scan.nodes.iter().filter_map(move |(&inode, node)| {
+        let directory = match node.kind {
+            FsNodeKind::Dir { .. } => true,
+            FsNodeKind::File { .. } => false,
+            FsNodeKind::Symlink => return None,
+        };
+        Some(PosixEntry {
+            metadata: node.metadata,
+            directory,
+            recovery_directory: Some(inode) == recovery_inode,
+        })
+    }))
+}

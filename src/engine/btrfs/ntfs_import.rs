@@ -3,8 +3,8 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::filesystems::ext4::InodeTime;
 use crate::filesystems::ntfs::{dos_attributes, times as ntfs_times};
+use crate::metadata::InodeTime;
 use rustix::fs::{Timespec, Timestamps};
 
 fn restore_dos_attributes(path: &Path, output: &Path, regular: bool) -> io::Result<()> {

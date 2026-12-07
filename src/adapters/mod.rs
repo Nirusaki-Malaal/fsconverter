@@ -1,5 +1,7 @@
 //! Filesystem compatibility policies shared by the conversion commands.
-//! Image staging, transfer and publication are handled by the conversion engines.
+//! Source code reads filesystem metadata. Destination rules consume the facts in
+//! `crate::metadata` without opening the source image. Engines coordinate source
+//! reads, destination checks, image staging, and writes.
 
 pub mod btrfs;
 pub mod ext4;
@@ -13,9 +15,9 @@ use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
 
-use crate::filesystems::ext4::InodeTime;
 use crate::image::checks::read_label;
 use crate::image::io::capture;
+use crate::metadata::InodeTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filesystem {

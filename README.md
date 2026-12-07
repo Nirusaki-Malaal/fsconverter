@@ -27,6 +27,7 @@ Use a backed-up, unmounted image with enough free space for staging. Omit `--com
 
 - `src/bin/` contains the three commands and their argument parsing.
 - `src/adapters/` contains the compatibility rules for ext4, NTFS, and Btrfs.
+- `src/metadata.rs` defines the source facts used by compatibility rules.
 - `src/engine/` runs and verifies conversions.
 - `src/filesystems/` contains low-level filesystem readers and metadata helpers.
 - `src/image/` handles shared image checks, staging, and publication.

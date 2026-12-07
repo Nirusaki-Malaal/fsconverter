@@ -1,12 +1,8 @@
 use std::io;
 
-use super::{i32_le, u16_le, u32_le, EXT4_XATTR_INDEX_SYSTEM, EXT4_XATTR_MAGIC};
+use crate::metadata::{InodeTime, InodeTimes, PosixMetadata};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InodeTime {
-    pub seconds: i64,
-    pub nanos: u32,
-}
+use super::{i32_le, u16_le, u32_le, EXT4_XATTR_INDEX_SYSTEM, EXT4_XATTR_MAGIC};
 
 impl InodeTime {
     pub fn fits_ext4(self) -> bool {
@@ -49,14 +45,6 @@ fn decode_time(raw: &[u8], base: usize, extra: usize, end: usize) -> io::Result<
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InodeTimes {
-    pub accessed: InodeTime,
-    pub modified: InodeTime,
-    pub changed: InodeTime,
-    pub created: InodeTime,
-}
-
 pub(super) fn read_times(raw: &[u8]) -> io::Result<InodeTimes> {
     let end = inode_extra_end(raw)?;
     let modified = decode_time(raw, 0x10, 0x88, end)?;
@@ -70,15 +58,6 @@ pub(super) fn read_times(raw: &[u8]) -> io::Result<InodeTimes> {
             modified
         },
     })
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct PosixMetadata {
-    pub(crate) mode: u16,
-    pub(crate) uid: u32,
-    pub(crate) gid: u32,
-    pub(crate) xattrs: bool,
-    pub(crate) nonportable_flags: bool,
 }
 
 pub(super) fn read_posix_metadata(raw: &[u8]) -> io::Result<PosixMetadata> {

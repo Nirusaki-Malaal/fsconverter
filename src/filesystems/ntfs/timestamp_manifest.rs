@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
-use crate::filesystems::ext4::{InodeTime, InodeTimes};
 use crate::filesystems::ntfs::times as ntfs_times;
+use crate::metadata::{InodeTime, InodeTimes};
 
 pub type TimestampManifest = HashMap<u32, InodeTimes>;
 
