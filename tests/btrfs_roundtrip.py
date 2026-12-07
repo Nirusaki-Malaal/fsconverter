@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import os
 import re
 import subprocess
+import shutil
 import struct
 import time
 from pathlib import Path
@@ -826,28 +827,90 @@ def preserve_preallocation(root, binary, source_kind, destination_kind):
     print(f"Verified {source_kind} to {destination_kind} preallocation and {source_kind} to NTFS loss consent", flush=True)
 
 
+def verify_staged_link_identity(root, binary):
+    source = root / "link-identity.img"
+    sparse_image(source, 256)
+    run("mkfs.btrfs", "-q", "-K", source)
+    with mount(root / "link-identity-source", source, "btrfs", writable=True) as src:
+        for name in ("one", "two"):
+            (src / name).write_bytes(b"identical payload")
+            os.utime(src / name, ns=(1_700_000_000_000_000_000,) * 2)
+        assert (src / "one").stat().st_ino != (src / "two").stat().st_ino
+
+    hooks = root / "link-identity-hooks"
+    hooks.mkdir()
+    wrapper = hooks / "rsync"
+    wrapper.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+args = sys.argv[1:]
+subprocess.run([os.environ["TEST_REAL_RSYNC"], *args], check=True)
+if "--dry-run" not in args:
+    stage = Path(args[-1])
+    stamp = stage.stat()
+    (stage / "two").unlink()
+    os.link(stage / "one", stage / "two")
+    os.utime(stage, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+""")
+    wrapper.chmod(0o700)
+    environment = dict(os.environ, PATH=f"{hooks}:{os.environ['PATH']}",
+                       TEST_REAL_RSYNC=shutil.which("rsync"))
+    for kind in ("ext4", "ntfs"):
+        image = root / f"link-identity-{kind}.img"
+        run("cp", "--sparse=always", source, image)
+        before = checksum(image)
+        outcome = subprocess.run([binary, image, "--to", kind, "--commit"],
+                                 env=environment, capture_output=True, timeout=60)
+        assert outcome.returncode != 0, outcome.stdout.decode()
+        assert b"unrelated source entries share a staged inode" in outcome.stderr, outcome.stderr.decode()
+        assert checksum(image) == before
+    print("Verified Btrfs export refuses accidental hard links even when file checksums match", flush=True)
+
+
 def publication_failures(root, binary):
     tool = root / "sync_fault.so"
     run("cc", "-shared", "-fPIC", Path(__file__).with_name("sync_fault.c"), "-o", tool, "-ldl")
-    for phase in ("before-rename", "after-rename"):
-        case = root / phase
-        case.mkdir()
-        tree = case / "tree"
-        tree.mkdir()
-        (tree / "payload").write_bytes(b"failure injection fixture")
-        image = case / "sync.img"
-        make_ext4(image, tree, 256)
-        before = checksum(image)
-        env = dict(os.environ, LD_PRELOAD=str(tool), CONVERTER_SYNC_PARENT=str(case), CONVERTER_SYNC_FAIL=phase)
-        result = subprocess.run([binary, image, "--to", "btrfs", "--commit"], env=env, capture_output=True, timeout=45)
-        assert result.returncode != 0, result.stdout
-        if phase == "before-rename":
-            assert b"could not sync destination directory before publication" in result.stderr, result.stderr
-            assert checksum(image) == before
-        else:
-            assert b"image published at" in result.stderr, result.stderr
-            with mount(case / "btrfs", image, "btrfs") as dest:
-                assert (dest / "payload").read_bytes() == b"failure injection fixture"
+    tree = root / "sync-tree"
+    tree.mkdir()
+    payload = b"failure injection fixture"
+    (tree / "payload").write_bytes(payload)
+    ext4 = root / "sync-source-ext4.img"
+    make_ext4(ext4, tree, 256)
+    btrfs = root / "sync-source-btrfs.img"
+    sparse_image(btrfs, 256)
+    run("mkfs.btrfs", "-q", "-K", "-r", tree, btrfs)
+    ntfs = root / "sync-source-ntfs.img"
+    make_ntfs(ntfs, root / "sync-source-ntfs", {"payload": payload})
+
+    routes = ((ext4, "btrfs"), (ntfs, "btrfs"), (btrfs, "ext4"), (btrfs, "ntfs"))
+    for source, kind in routes:
+        for phase in ("before-rename", "after-rename"):
+            case = root / f"{source.stem}-to-{kind}-{phase}"
+            case.mkdir()
+            image = case / "sync.img"
+            run("cp", "--sparse=always", source, image)
+            before = checksum(image)
+            env = dict(os.environ, LD_PRELOAD=str(tool), CONVERTER_SYNC_PARENT=str(case),
+                       CONVERTER_SYNC_FAIL=phase)
+            command = [binary, image, "--to", kind, "--commit"]
+            if source == ntfs:
+                command.append("--allow-lossy-metadata")
+            result = subprocess.run(command, env=env, capture_output=True, timeout=60)
+            assert result.returncode != 0, result.stdout
+            if phase == "before-rename":
+                assert b"could not sync destination directory before publication" in result.stderr, result.stderr
+                assert checksum(image) == before
+            else:
+                assert b"image published at" in result.stderr, result.stderr
+                assert run("blkid", "-p", "-s", "TYPE", "-o", "value", image).strip() == kind.encode()
+                if kind == "ntfs":
+                    assert run("ntfscat", image, "/payload") == payload
+                else:
+                    with mount(case / "published", image, kind) as dest:
+                        assert (dest / "payload").read_bytes() == payload
 
     tree = root / "dirty-ext4-tree"
     tree.mkdir()
@@ -864,7 +927,7 @@ def publication_failures(root, binary):
     expect_error(binary, image, "--to", "btrfs", "--size-mib", "32", "--commit",
                  "--allow-lossy-metadata", message=b"rsync failed")
     assert checksum(image) == before
-    print("Verified publication sync failures and out-of-space rollback", flush=True)
+    print("Verified publication sync failures on all four Btrfs routes and out-of-space rollback", flush=True)
 
 
 def races(root, binary, workers, interrupted):
@@ -931,6 +994,7 @@ def main():
         ext4_copy_only_layouts(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
+        verify_staged_link_identity(root, binary)
         publication_failures(root, binary)
         races(root / "race", binary, args.workers, False)
         races(root / "interrupted", binary, args.workers, True)

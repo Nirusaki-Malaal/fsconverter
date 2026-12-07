@@ -928,6 +928,10 @@ impl<'a> Ext4Reader<'a> {
         Ok(())
     }
 
+    pub fn verify_regular_file_size(&self, inode: u32, source_size: u64) -> io::Result<()> {
+        check_regular_file_size(&self.read_inode_raw(inode)?, source_size)
+    }
+
     pub fn verify_regular_file(
         &self,
         inode: u32,
@@ -936,16 +940,14 @@ impl<'a> Ext4Reader<'a> {
         buffers: &mut [[u8; 65536]; 2],
     ) -> io::Result<()> {
         let raw = self.read_inode_raw(inode)?;
-        let size = u64::from(u32_le(&raw, 4)) | (u64::from(u32_le(&raw, 0x6c)) << 32);
+        check_regular_file_size(&raw, source_size)?;
+        let size = source_size;
         let mismatch = || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ext4 file content differs from source",
             )
         };
-        if u16_le(&raw, 0) & S_IFMT != S_IFREG || size != source_size {
-            return Err(mismatch());
-        }
         let [expected, actual] = buffers;
         if has_inline_data(&raw) {
             let bytes = self.read_inode_bytes(&raw, size)?;
@@ -1142,4 +1144,15 @@ impl<'a> Ext4Reader<'a> {
             verity_files,
         })
     }
+}
+
+fn check_regular_file_size(raw: &[u8], source_size: u64) -> io::Result<()> {
+    let size = u64::from(u32_le(raw, 4)) | (u64::from(u32_le(raw, 0x6c)) << 32);
+    if u16_le(raw, 0) & S_IFMT != S_IFREG || size != source_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged ext4 regular file type or size differs from source",
+        ));
+    }
+    Ok(())
 }

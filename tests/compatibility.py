@@ -5,6 +5,7 @@ import argparse
 import datetime
 import os
 import re
+import shutil
 from pathlib import Path
 import struct
 import subprocess
@@ -206,6 +207,36 @@ def ext4_allocation_layouts(root, forward):
     print("Verified sparse_super2 backup placement and bigalloc allocation maps", flush=True)
 
 
+def reverse_rejects_truncated_file(root, reverse):
+    image = root / "truncation-source.img"
+    make_ntfs(image, root / "truncation-source", {"payload": b"complete payload"})
+    before = checksum(image)
+    hooks = root / "truncation-hooks"
+    hooks.mkdir()
+    mkfs = hooks / "mkfs.ext4"
+    mkfs.write_text("""#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+subprocess.run([os.environ["TEST_REAL_MKFS"], *args], check=True)
+subprocess.run(["debugfs", "-w", "-R", "set_inode_field /payload size 4", args[-1]],
+               check=True)
+""")
+    mkfs.chmod(0o700)
+    env = dict(os.environ, PATH=f"{hooks}:{os.environ['PATH']}",
+               TEST_REAL_MKFS=shutil.which("mkfs.ext4"))
+    for flags in ((), ("--verify-data",)):
+        target = root / "truncated.ext4"
+        result = subprocess.run([reverse, *flags, image, target], env=env,
+                                capture_output=True, timeout=60)
+        assert result.returncode != 0, result.stdout.decode()
+        assert b"staged ext4 regular file type or size differs from source" in result.stderr, result.stderr
+        assert not target.exists() and checksum(image) == before
+    print("Verified the NTFS import rejects truncated files with and without byte verification", flush=True)
+
+
 def reverse_volume_labels(root, reverse):
     source = root / "labeled-ntfs.img"
     make_ntfs(source, root / "label-fixture", {"payload": b"label test"})
@@ -319,6 +350,7 @@ def main():
         posix_metadata_guard(root, forward)
         mapped_permissions(root, reverse)
         reverse_volume_labels(root, reverse)
+        reverse_rejects_truncated_file(root, reverse)
         ext4_allocation_layouts(root, forward)
         hibernation_and_reparse(root, reverse)
         sync_failures(root, forward, reverse, ext4, ntfs)

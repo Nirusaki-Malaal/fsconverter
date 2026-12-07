@@ -8,6 +8,8 @@ use std::time::UNIX_EPOCH;
 use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, record_timestamps};
 use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
 
+use super::tree_metadata::InodePairs;
+
 fn inode_time(seconds: i64, nanos: i64, path: &Path) -> io::Result<InodeTime> {
     if !(i64::from(i32::MIN)..=0x37fff_ffff).contains(&seconds)
         || !(0..1_000_000_000).contains(&nanos)
@@ -25,6 +27,7 @@ fn inode_time(seconds: i64, nanos: i64, path: &Path) -> io::Result<InodeTime> {
 pub fn collect(source: &Path, target: &Path) -> io::Result<HashMap<u32, InodeTimes>> {
     let mut pending = vec![source.to_path_buf()];
     let mut times = HashMap::new();
+    let mut links = InodePairs::default();
     while let Some(path) = pending.pop() {
         let input = path.symlink_metadata()?;
         if input.is_dir() {
@@ -35,6 +38,9 @@ pub fn collect(source: &Path, target: &Path) -> io::Result<HashMap<u32, InodeTim
 
         let relative = path.strip_prefix(source).map_err(io::Error::other)?;
         let output = target.join(relative).symlink_metadata()?;
+        if !links.record(&input, output.ino(), relative)? {
+            continue;
+        }
         let inode = u32::try_from(output.ino()).map_err(io::Error::other)?;
         let created = input.created().map_err(|err| {
             io::Error::new(
@@ -61,14 +67,7 @@ pub fn collect(source: &Path, target: &Path) -> io::Result<HashMap<u32, InodeTim
             modified: inode_time(input.mtime(), input.mtime_nsec(), relative)?,
             changed: inode_time(input.ctime(), input.ctime_nsec(), relative)?,
         };
-        if times
-            .insert(inode, desired)
-            .is_some_and(|previous| previous != desired)
-        {
-            return Err(io::Error::other(format!(
-                "inconsistent timestamps for staged inode {inode}"
-            )));
-        }
+        times.insert(inode, desired);
     }
     Ok(times)
 }

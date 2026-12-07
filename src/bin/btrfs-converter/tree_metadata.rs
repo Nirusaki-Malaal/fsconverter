@@ -41,6 +41,33 @@ fn same_times(a: &Metadata, b: &Metadata) -> bool {
         == (b.atime(), b.atime_nsec(), b.mtime(), b.mtime_nsec())
 }
 
+#[derive(Default)]
+pub struct InodePairs {
+    source_to_target: HashMap<u64, u64>,
+    target_to_source: HashMap<u64, u64>,
+}
+
+impl InodePairs {
+    /// Return true on the first path for this inode pair.
+    pub fn record(&mut self, source: &Metadata, target: u64, path: &Path) -> io::Result<bool> {
+        if let Some(&previous) = self.source_to_target.get(&source.ino()) {
+            if previous != target || source.is_dir() {
+                return Err(io::Error::other(format!(
+                    "staged hard-link mapping differs at {path:?}"
+                )));
+            }
+            return Ok(false);
+        }
+        if self.target_to_source.insert(target, source.ino()).is_some() {
+            return Err(io::Error::other(format!(
+                "unrelated source entries share a staged inode at {path:?}"
+            )));
+        }
+        self.source_to_target.insert(source.ino(), target);
+        Ok(true)
+    }
+}
+
 /// Restore metadata that rsync cannot carry exactly and check hard-link identity.
 pub fn restore(
     source: &Path,
@@ -48,8 +75,7 @@ pub fn restore(
     mut restore_entry: impl FnMut(&Path, &Path, bool) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut pending = vec![source.to_owned()];
-    let mut source_to_target = HashMap::new();
-    let mut target_to_source = HashMap::new();
+    let mut links = InodePairs::default();
     while let Some(path) = pending.pop() {
         let input = path.symlink_metadata()?;
         if input.is_dir() {
@@ -60,19 +86,8 @@ pub fn restore(
         let relative = path.strip_prefix(source).map_err(io::Error::other)?;
         let output = destination.join(relative);
         let target = output.symlink_metadata()?.ino();
-        if let Some(&previous) = source_to_target.get(&input.ino()) {
-            if previous != target || input.is_dir() {
-                return Err(io::Error::other(format!(
-                    "Btrfs hard-link mapping differs at {relative:?}"
-                )));
-            }
+        if !links.record(&input, target, relative)? {
             continue;
-        }
-        source_to_target.insert(input.ino(), target);
-        if target_to_source.insert(target, input.ino()).is_some() {
-            return Err(io::Error::other(format!(
-                "unrelated source entries share a Btrfs inode at {relative:?}"
-            )));
         }
         restore_entry(&path, &output, input.is_file())?;
         copy_times(&input, &output)?;

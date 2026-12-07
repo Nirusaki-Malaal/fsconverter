@@ -166,7 +166,7 @@ pub fn copy_and_verify(
         } else if metadata.is_symlink() {
             let destination = source_path.read_link()?;
             reader.verify_symlink(inode, destination.as_os_str().as_bytes())?;
-        } else if verify_data && metadata.is_file() {
+        } else if verify_data {
             reader
                 .verify_regular_file(
                     inode,
@@ -174,6 +174,12 @@ pub fn copy_and_verify(
                     &mut File::open(&source_path)?,
                     &mut buffers,
                 )
+                .map_err(|err| {
+                    io::Error::new(err.kind(), format!("{}: {err}", source_path.display()))
+                })?;
+        } else {
+            reader
+                .verify_regular_file_size(inode, metadata.len())
                 .map_err(|err| {
                     io::Error::new(err.kind(), format!("{}: {err}", source_path.display()))
                 })?;
