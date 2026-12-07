@@ -19,6 +19,8 @@ The forward converter requires 4 KiB ext4 blocks and `mkfs.ntfs`. With `--commit
 
 The NTFS writer restores read-only, hidden, and system flags saved in `user.ntfs.dos_attributes`. Start with the default read-only scan. Commit takes an exclusive advisory lock, runs `e2fsck -fn` on the source, copies or reflinks it to a private sibling directory, converts the copy, checks its NTFS volume flags and runs `ntfsfix -n`, and flushes the image before replacing the original pathname. It flushes the parent directory before reporting success. A commit requires an offline regular image with one hard link. Raw block devices are available for dry runs. Staging can require space for another image.
 
+The forward converter supports ext4 `sparse_super2` backup placement and `bigalloc` allocation clusters. It expands each free ext4 allocation cluster into 4 KiB blocks for NTFS while protecting ext4 metadata until the staged conversion is ready.
+
 The Linux NTFS checks cover basic NTFS structures. Windows `chkdsk` can perform a more complete NTFS check.
 
 Pass `--verify-data` to compare every converted regular file byte for byte before publication. In the forward direction, this option requires `--commit` and enough permission for a read-only FUSE mount.

@@ -83,6 +83,8 @@ pub struct Ext4Superblock {
     pub first_data_block: u32,
     pub block_size: u64,
     pub blocks_per_group: u32,
+    blocks_per_cluster: u64,
+    sparse_backup_groups: Option<[u32; 2]>,
     pub inodes_per_group: u32,
     pub inode_size: u16,
     pub desc_size: u16,
@@ -253,7 +255,11 @@ fn is_power_of(mut n: u32, base: u32) -> bool {
     n == 1
 }
 
-fn group_has_superblock(group: u32, ro_compat: u32) -> bool {
+fn group_has_superblock(group: u32, sb: &Ext4Superblock) -> bool {
+    if let Some(groups) = sb.sparse_backup_groups {
+        return group == 0 || groups.contains(&group);
+    }
+    let ro_compat = sb.feature_ro_compat;
     if (ro_compat & EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER) == 0 {
         return true;
     }
@@ -319,18 +325,30 @@ impl<'a> Ext4Reader<'a> {
             | EXT4_FEATURE_INCOMPAT_CSUM_SEED
             | EXT4_FEATURE_INCOMPAT_LARGEDIR
             | EXT4_FEATURE_INCOMPAT_INLINE_DATA;
-        if feature_incompat & !supported_incompat != 0
-            || feature_ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0
-            || feature_compat & EXT4_FEATURE_COMPAT_SPARSE_SUPER2 != 0
-        {
+        if feature_incompat & !supported_incompat != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "ext4 uses features unsupported by the in-place converter",
             ));
         }
 
+        // Bigalloc bitmaps use one bit per cluster. Extents themselves
+        // still record physical addresses and lengths in filesystem blocks.
+        let log_cluster_size = u32_le(&sb_buf, 0x1c);
+        let cluster_shift = log_cluster_size.checked_sub(log_block_size);
+        let blocks_per_cluster = cluster_shift
+            .and_then(|shift| 1u64.checked_shl(shift))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 cluster size")
+            })?;
+        let clusters_per_group = u64::from(u32_le(&sb_buf, 0x24));
+        let bigalloc = feature_ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0;
         if blocks_per_group == 0
-            || u64::from(blocks_per_group) > BLOCK_SIZE * 8
+            || clusters_per_group == 0
+            || clusters_per_group > BLOCK_SIZE * 8
+            || clusters_per_group.checked_mul(blocks_per_cluster)
+                != Some(u64::from(blocks_per_group))
+            || (!bigalloc && blocks_per_cluster != 1)
             || inodes_per_group == 0
             || u64::from(inodes_per_group) > BLOCK_SIZE * 8
             || inode_size < 128
@@ -391,6 +409,19 @@ impl<'a> Ext4Reader<'a> {
             ));
         }
 
+        let sparse_backup_groups = (feature_compat & EXT4_FEATURE_COMPAT_SPARSE_SUPER2 != 0)
+            .then(|| [u32_le(&sb_buf, 0x24c), u32_le(&sb_buf, 0x250)]);
+        if sparse_backup_groups.is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|&group| group != u32::MAX && group >= num_groups)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ext4 backup superblock group outside filesystem bounds",
+            ));
+        }
+
         let reserved_gdt_blocks = u16_le(&sb_buf, 0xCE);
 
         let sb = Ext4Superblock {
@@ -399,6 +430,8 @@ impl<'a> Ext4Reader<'a> {
             first_data_block,
             block_size,
             blocks_per_group,
+            blocks_per_cluster,
+            sparse_backup_groups,
             inodes_per_group,
             inode_size,
             desc_size,
@@ -503,35 +536,36 @@ impl<'a> Ext4Reader<'a> {
             ((self.sb.inodes_per_group as u64 * self.sb.inode_size as u64) + BLOCK_SIZE - 1)
                 / BLOCK_SIZE;
 
-        for (g_idx, gd) in self.groups.iter().enumerate() {
-            let group_start =
-                self.sb.first_data_block as u64 + g_idx as u64 * self.sb.blocks_per_group as u64;
-            let group_end =
-                (group_start + self.sb.blocks_per_group as u64).min(self.sb.blocks_count);
-            let group_len = group_end.saturating_sub(group_start);
+        let cluster_blocks = self.sb.blocks_per_cluster;
+        let protect_metadata = |map: &mut BitSet, block: u64, len: u64| {
+            let start = block / cluster_blocks * cluster_blocks;
+            let end = (block + len).div_ceil(cluster_blocks) * cluster_blocks;
+            map.clear_range(start, end.min(self.sb.blocks_count) - start);
+        };
+        let gdt_blocks =
+            (u64::from(self.sb.num_groups) * u64::from(self.sb.desc_size)).div_ceil(BLOCK_SIZE);
+        let superblock_blocks = 1 + gdt_blocks + u64::from(self.sb.reserved_gdt_blocks);
 
-            if (gd.flags & EXT4_BG_BLOCK_UNINIT) != 0 {
-                // Uninitialized group: all blocks are free except this group's metadata
+        for (g_idx, gd) in self.groups.iter().enumerate() {
+            let group_start = g_idx as u64 * u64::from(self.sb.blocks_per_group);
+            let group_end =
+                (group_start + u64::from(self.sb.blocks_per_group)).min(self.sb.blocks_count);
+            let group_len = group_end - group_start;
+            if gd.flags & EXT4_BG_BLOCK_UNINIT != 0 {
                 free_map.set_range(group_start, group_len);
-                if group_has_superblock(g_idx as u32, self.sb.feature_ro_compat) {
-                    let gdt_blocks =
-                        ((self.sb.num_groups as u64 * self.sb.desc_size as u64) + BLOCK_SIZE - 1)
-                            / BLOCK_SIZE;
-                    let sb_meta = 1 + gdt_blocks + self.sb.reserved_gdt_blocks as u64;
-                    free_map.clear_range(group_start, sb_meta.min(group_len));
-                }
-                free_map.clear(gd.block_bitmap);
-                free_map.clear(gd.inode_bitmap);
-                free_map.clear_range(gd.inode_table, inode_table_blocks);
             } else {
                 self.read_block(gd.block_bitmap, &mut bmp_blk)?;
-                for rel in 0..group_len {
-                    let byte = bmp_blk[(rel >> 3) as usize];
-                    let used = (byte & (1u8 << (rel & 7))) != 0;
-                    if !used {
-                        free_map.set(group_start + rel);
+                for cluster in 0..group_len.div_ceil(cluster_blocks) {
+                    let byte = bmp_blk[(cluster / 8) as usize];
+                    if byte & (1u8 << (cluster % 8)) == 0 {
+                        let first = group_start + cluster * cluster_blocks;
+                        free_map.set_range(first, cluster_blocks.min(group_end - first));
                     }
                 }
+            }
+
+            if group_has_superblock(g_idx as u32, &self.sb) {
+                protect_metadata(&mut free_map, group_start, superblock_blocks.min(group_len));
             }
         }
 
@@ -549,9 +583,9 @@ impl<'a> Ext4Reader<'a> {
 
         // Extra paranoia: protect every group's bitmaps & inode tables even if a bitmap bit were off
         for gd in &self.groups {
-            free_map.clear(gd.block_bitmap);
-            free_map.clear(gd.inode_bitmap);
-            free_map.clear_range(gd.inode_table, inode_table_blocks);
+            protect_metadata(&mut free_map, gd.block_bitmap, 1);
+            protect_metadata(&mut free_map, gd.inode_bitmap, 1);
+            protect_metadata(&mut free_map, gd.inode_table, inode_table_blocks);
         }
 
         Ok(free_map)
@@ -1066,7 +1100,7 @@ impl<'a> Ext4Reader<'a> {
         // Record backup superblock block numbers for post-commit scrubbing
         let mut backup_superblocks = Vec::new();
         for g in 1..self.sb.num_groups {
-            if group_has_superblock(g, self.sb.feature_ro_compat) {
+            if group_has_superblock(g, &self.sb) {
                 let blk =
                     self.sb.first_data_block as u64 + g as u64 * self.sb.blocks_per_group as u64;
                 if blk < self.sb.blocks_count {

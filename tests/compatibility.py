@@ -10,7 +10,7 @@ import struct
 import subprocess
 import tempfile
 
-from stress import checksum, expect_error, make_ext4, make_ntfs, run
+from stress import checksum, expect_error, make_ext4, make_ntfs, run, sparse_image
 
 
 def expect_write_failure(command, env, message):
@@ -152,6 +152,60 @@ def mapped_permissions(root, reverse):
     print("Explicit Windows SID mapping preserved Linux ownership and mode", flush=True)
 
 
+def ext4_allocation_layouts(root, forward):
+    source_tree = root / "allocation-tree"
+    source_tree.mkdir()
+    contents = bytes(range(256)) * (32768 + 5)
+    (source_tree / "payload").write_bytes(contents)
+    os.link(source_tree / "payload", source_tree / "alias")
+    with (source_tree / "sparse").open("wb") as stream:
+        stream.write(b"head")
+        stream.seek(2 * 1024**2)
+        stream.write(b"tail")
+
+    layouts = (
+        ("sparse-zero", "sparse_super2", 0, 0),
+        ("sparse-one", "sparse_super2", 1, 0),
+        ("sparse-two", "sparse_super2", 2, 0),
+        ("bigalloc", "bigalloc", 0, 16 * 1024),
+        ("combined", "bigalloc,sparse_super2", 2, 64 * 1024),
+    )
+    for name, features, backups, cluster_bytes in layouts:
+        image = root / f"{name}.img"
+        sparse_image(image, 288 if name == "combined" else 192)
+        geometry = ("-C", str(cluster_bytes)) if cluster_bytes else ()
+        # Keep enough groups for two backups even with 64 KiB allocation units.
+        run("mkfs.ext4", "-q", "-b", "4096", "-g", "2048", "-O", features,
+            "-E", f"num_backup_sb={backups}", *geometry, "-d", source_tree, image)
+        reported = run("dumpe2fs", "-g", image)
+        backup_blocks = []
+        for row in reported.splitlines():
+            cells = row.split(b":")
+            if len(cells) == 7 and cells[0].isdigit() and int(cells[0]) and cells[2] != b"-1":
+                backup_blocks.append(int(cells[2]))
+        if "sparse_super2" in features:
+            assert len(backup_blocks) == backups, (name, reported)
+        if name == "bigalloc":
+            assert backup_blocks, reported
+        with image.open("rb") as stream:
+            for block in backup_blocks:
+                stream.seek(block * 4096 + 0x38)
+                assert stream.read(2) == b"\x53\xef"
+
+        before = checksum(image)
+        run(forward, image)
+        assert checksum(image) == before
+        run(forward, image, "--commit", "--verify-data")
+        assert run("ntfscat", image, "/payload") == contents
+        assert run("ntfscat", image, "/alias") == contents
+        assert run("ntfscat", image, "/sparse") == b"head" + bytes(2 * 1024**2 - 4) + b"tail"
+        with image.open("rb") as stream:
+            for block in backup_blocks:
+                stream.seek(block * 4096 + 0x38)
+                assert stream.read(2) == bytes(2)
+    print("Verified sparse_super2 backup placement and bigalloc allocation maps", flush=True)
+
+
 def reverse_volume_labels(root, reverse):
     source = root / "labeled-ntfs.img"
     make_ntfs(source, root / "label-fixture", {"payload": b"label test"})
@@ -265,6 +319,7 @@ def main():
         posix_metadata_guard(root, forward)
         mapped_permissions(root, reverse)
         reverse_volume_labels(root, reverse)
+        ext4_allocation_layouts(root, forward)
         hibernation_and_reparse(root, reverse)
         sync_failures(root, forward, reverse, ext4, ntfs)
         reject_attached_images(reverse, ntfs, root)
