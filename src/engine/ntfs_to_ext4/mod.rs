@@ -1,7 +1,7 @@
 mod convert;
 mod metadata;
 
-pub use convert::convert;
+pub use convert::{convert, convert_as_owner, preflight};
 
 use std::io;
 use std::path::PathBuf;

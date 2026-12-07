@@ -1,0 +1,13 @@
+[package]
+name = "fsconverter-gui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gpui = "0.2.2"
+ext4-to-ntfs = { path = ".." }
+
+[profile.dev]
+debug = 0
+incremental = false

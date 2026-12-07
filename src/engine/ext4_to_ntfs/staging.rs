@@ -5,12 +5,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::adapters::{ext4, ntfs};
+use crate::engine::progress::{report, Stage};
 use crate::filesystems::ntfs::dos_attributes;
-use crate::image::io::{absolute_filename, copy_image, LockedSource, StagedImage};
-use crate::image::inode_pairs::InodePairs;
 use crate::filesystems::ntfs::mount::ReadOnlyMount;
 use crate::filesystems::ntfs::times as ntfs_times;
 use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
+use crate::image::inode_pairs::InodePairs;
+use crate::image::io::{absolute_filename, copy_image, LockedSource, StagedImage};
 
 use super::writer::ConversionReport;
 
@@ -19,20 +20,25 @@ pub fn commit(
     timestamps: Option<&TimestampManifest>,
     convert: impl FnOnce(&File, u64) -> io::Result<ConversionReport>,
 ) -> io::Result<ConversionReport> {
+    report(Stage::Check);
     let source = LockedSource::open(absolute_filename(path)?, true)?;
     source.ensure_detached()?;
     ext4::check(&source.path)?;
+    report(Stage::Prepare);
     let image = StagedImage::new(source.path.clone(), ".ext4-to-ntfs-")?;
     copy_image(&source.path, image.path(), true)?;
     image.verify_named_file()?;
     source.verify_unchanged()?;
-    let report = convert(image.file(), source.size())?;
+    report(Stage::Convert);
+    let converted = convert(image.file(), source.size())?;
+    report(Stage::Verify);
     ntfs::check(image.path())?;
-    if !report.verification.is_empty() {
-        verify_ntfs(&source, image.path(), &report.verification, timestamps)?;
+    if !converted.verification.is_empty() {
+        verify_ntfs(&source, image.path(), &converted.verification, timestamps)?;
     }
+    report(Stage::Publish);
     image.publish(&source, true)?;
-    Ok(report)
+    Ok(converted)
 }
 
 fn verify_ntfs(

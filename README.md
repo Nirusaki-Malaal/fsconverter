@@ -32,3 +32,15 @@ Use a backed-up, unmounted image with enough free space for staging. Omit `--com
 - `src/filesystems/` contains low-level filesystem readers and metadata helpers.
 - `src/image/` handles shared image checks, staging, and publication.
 - `tests/` contains the integration, stress, and Windows check scripts.
+
+## Desktop app
+
+Build and launch the Linux [GPUI](https://www.gpui.rs/) app with a current stable Rust toolchain.
+
+```sh
+cargo run --locked --manifest-path gui/Cargo.toml
+```
+
+Browse for or drop an offline image containing a single filesystem. Choose a target, run preflight, and review the conversion before confirming. The progress bar tracks stages. The activity panel shows tool output and error codes.
+
+The desktop app uses the same conversion engines as the command line. Five routes replace the selected image after verification. NTFS → ext4 creates a new image. Physical block devices and mounted images are unsupported. Use the administrator option if your route requires mount permissions. That option uses `pkexec` and a working desktop polkit agent. Native file dialogs use the desktop portal.

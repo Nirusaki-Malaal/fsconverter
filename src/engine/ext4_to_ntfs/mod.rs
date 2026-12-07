@@ -24,6 +24,10 @@ pub const DEFAULT_TEMP_DIR: &str = "/tmp";
 
 pub enum ConversionMode {
     DryRun,
+    Preflight {
+        allow_skipped: bool,
+        allow_lossy_metadata: bool,
+    },
     Commit {
         allow_skipped: bool,
         allow_lossy_metadata: bool,
@@ -43,7 +47,7 @@ pub fn convert(
         ConversionMode::Commit { .. } => staging::commit(target, timestamps, |file, size| {
             convert_image(file, size, target, label, temp_dir, mode, timestamps)
         }),
-        ConversionMode::DryRun => {
+        ConversionMode::DryRun | ConversionMode::Preflight { .. } => {
             let mut file = File::open(target)?;
             let size = file.seek(SeekFrom::End(0))?;
             convert_image(&file, size, target, label, temp_dir, mode, None)
@@ -84,7 +88,7 @@ fn convert_image(
     mode: ConversionMode,
     timestamps: Option<&TimestampManifest>,
 ) -> io::Result<ConversionReport> {
-    let dry_run = matches!(mode, ConversionMode::DryRun);
+    let dry_run = !matches!(mode, ConversionMode::Commit { .. });
     if dev_bytes < 4 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -168,6 +172,10 @@ fn convert_image(
             allow_skipped,
             allow_lossy_metadata,
             ..
+        }
+        | ConversionMode::Preflight {
+            allow_skipped,
+            allow_lossy_metadata,
         } => (allow_skipped, allow_lossy_metadata),
     };
     let mut plan = ntfs::ExportPlan::default();

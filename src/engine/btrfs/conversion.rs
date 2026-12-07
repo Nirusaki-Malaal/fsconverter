@@ -8,6 +8,7 @@ use std::process::Command;
 
 use crate::adapters::{btrfs, ext4, ntfs, Filesystem, Route};
 use crate::engine::ext4_to_ntfs::{self, ConversionMode};
+use crate::engine::progress::{report, Stage};
 use crate::filesystems::ext4::{
     BLOCK_SIZE, EXT4_FEATURE_INCOMPAT_EA_INODE, EXT4_FEATURE_INCOMPAT_INLINE_DATA,
     EXT4_FEATURE_RO_COMPAT_BIGALLOC,
@@ -28,6 +29,7 @@ const MIN_NATIVE_IMAGE_BYTES: u64 = 112 * 1024 * 1024;
 const MIN_SEPARATE_BTRFS_GROUPS_BYTES: u64 = 45 * 1024 * 1024;
 
 pub fn run(options: Options) -> io::Result<()> {
+    report(Stage::Check);
     let source = LockedSource::open(absolute_filename(&options.image)?, options.commit)?;
     source.ensure_detached()?;
     let origin = Filesystem::detect(&source.path)?;
@@ -59,12 +61,15 @@ pub fn run(options: Options) -> io::Result<()> {
         return Ok(());
     }
 
+    report(Stage::Prepare);
     let staged = StagedImage::new(source.path.clone(), ".btrfs-converter-")?;
+    report(Stage::Convert);
     match plan {
         Plan::Ext4ToBtrfs(ext4) => ext4_to_btrfs(&source, &staged, size, &label, ext4)?,
         Plan::NtfsToBtrfs => ntfs_to_btrfs(&source, &staged, size, &label, &options)?,
         Plan::BtrfsExport => btrfs_to_other(&source, &staged, size, &label, &options)?,
     }
+    report(Stage::Verify);
     if Filesystem::detect(staged.path())? != destination {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -79,6 +84,7 @@ pub fn run(options: Options) -> io::Result<()> {
             .arg(&source.path)
             .arg(staged.path()),
     )?;
+    report(Stage::Publish);
     staged.publish(&source, true)?;
     println!(
         "Converted {} from {origin} to {destination}",
@@ -447,17 +453,19 @@ fn btrfs_to_other(
         .set_len(size)?;
     let times = populate_ext4(original.path(), &work, size, "", Filesystem::Ntfs)?;
     original.close()?;
-    ext4_to_ntfs::convert(
-        &work,
-        label,
-        Path::new(ext4_to_ntfs::DEFAULT_TEMP_DIR),
-        ConversionMode::Commit {
-            allow_skipped: options.allow_skipped,
-            allow_lossy_metadata: options.allow_lossy_metadata,
-            verify_data: true,
-        },
-        Some(&times),
-    )?;
+    crate::engine::progress::without_reporting(|| {
+        ext4_to_ntfs::convert(
+            &work,
+            label,
+            Path::new(ext4_to_ntfs::DEFAULT_TEMP_DIR),
+            ConversionMode::Commit {
+                allow_skipped: options.allow_skipped,
+                allow_lossy_metadata: options.allow_lossy_metadata,
+                verify_data: true,
+            },
+            Some(&times),
+        )
+    })?;
     copy_image(&work, staged.path(), false)
 }
 

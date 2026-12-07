@@ -3,3 +3,4 @@
 pub mod btrfs;
 pub mod ext4_to_ntfs;
 pub mod ntfs_to_ext4;
+pub mod progress;
