@@ -1,10 +1,48 @@
+use std::fs::File;
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
 use crate::image_io::{run_tool, LockedSource};
 
+pub(crate) fn require_clean_ext4_superblock(superblock: &[u8; 1024]) -> io::Result<()> {
+    const EXT4_MAGIC: u16 = 0xef53;
+    const CLEAN: u16 = 1;
+    const NEEDS_RECOVERY: u32 = 0x0004;
+    const ORPHAN_PRESENT: u32 = 0x0001_0000;
+    let word = |offset| u16::from_le_bytes([superblock[offset], superblock[offset + 1]]);
+    let dword = |i| {
+        u32::from_le_bytes([
+            superblock[i],
+            superblock[i + 1],
+            superblock[i + 2],
+            superblock[i + 3],
+        ])
+    };
+    if word(0x38) != EXT4_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing ext4 superblock signature",
+        ));
+    }
+    if word(0x3a) != CLEAN
+        || dword(0x60) & NEEDS_RECOVERY != 0
+        || dword(0x64) & ORPHAN_PRESENT != 0
+        || dword(0xe8) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ext4 must be cleanly unmounted with no pending journal recovery or orphans",
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_ext4(path: &Path) -> io::Result<()> {
+    let mut superblock = [0; 1024];
+    File::open(path)?.read_exact_at(&mut superblock, 1024)?;
+    require_clean_ext4_superblock(&superblock)?;
     run_tool(Command::new("e2fsck").args(["-f", "-n"]).arg(path))
 }
 

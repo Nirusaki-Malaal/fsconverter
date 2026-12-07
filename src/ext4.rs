@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 
 use crate::bitmap::BitSet;
+use crate::filesystem_checks::require_clean_ext4_superblock;
 
 mod inode_metadata;
 use inode_metadata::{read_posix_metadata, read_times, PosixMetadata};
@@ -16,7 +17,6 @@ const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_ROOT_INO: u32 = 2;
 
 const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
-const EXT4_FEATURE_INCOMPAT_RECOVER: u32 = 0x0004;
 const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
 const EXT4_FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
@@ -26,9 +26,7 @@ const EXT4_FEATURE_INCOMPAT_LARGEDIR: u32 = 0x4000;
 const EXT4_FEATURE_INCOMPAT_INLINE_DATA: u32 = 0x8000;
 const EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 const EXT4_FEATURE_RO_COMPAT_BIGALLOC: u32 = 0x0200;
-const EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT: u32 = 0x10000;
 const EXT4_FEATURE_COMPAT_SPARSE_SUPER2: u32 = 0x0200;
-const EXT4_CLEAN_STATE: u16 = 0x0001;
 
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
@@ -305,15 +303,7 @@ impl<'a> Ext4Reader<'a> {
         let feature_incompat = u32_le(&sb_buf, 0x60);
         let feature_ro_compat = u32_le(&sb_buf, 0x64);
 
-        if u16_le(&sb_buf, 0x3a) != EXT4_CLEAN_STATE
-            || feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER != 0
-            || feature_ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ext4 must be cleanly unmounted with no pending journal recovery or orphans",
-            ));
-        }
+        require_clean_ext4_superblock(&sb_buf)?;
 
         let supported_incompat = EXT4_FEATURE_INCOMPAT_FILETYPE
             | EXT4_FEATURE_INCOMPAT_EXTENTS
