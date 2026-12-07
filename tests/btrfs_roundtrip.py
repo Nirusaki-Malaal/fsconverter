@@ -445,6 +445,47 @@ def project_and_directory_sync(root, binary):
     print("Verified project quota loss consent and directory synchronous-update flags", flush=True)
 
 
+def verity_loss_guard(root, binary):
+    enable = root / "enable-verity"
+    run("cc", Path(__file__).with_name("enable_verity.c"), "-o", enable)
+    for origin in ("ext4", "btrfs"):
+        image = root / f"verity-{origin}.img"
+        sparse_image(image, 256)
+        if origin == "ext4":
+            run("mkfs.ext4", "-q", "-b", "4096", "-O", "verity", image)
+        else:
+            run("mkfs.btrfs", "-q", "-K", image)
+        with mount(root / f"verity-{origin}-source", image, origin, writable=True) as src:
+            (src / "protected").write_bytes(b"integrity fixture" * 1024)
+            proc = subprocess.run([enable, src / "protected"], capture_output=True)
+            if proc.returncode == 77:
+                print(f"Skipped fs-verity tests for {origin}: kernel support unavailable", flush=True)
+                continue
+            assert proc.returncode == 0, proc.stderr.decode()
+            assert b"V" in run("lsattr", "-d", src / "protected").split()[0]
+
+        other_linux = "ext4" if origin == "btrfs" else "btrfs"
+        for dest in (other_linux, "ntfs"):
+            target = root / f"verity-{origin}-{dest}.img"
+            run("cp", "--sparse=always", image, target)
+            before = checksum(target)
+            if origin == "ext4" and dest == "ntfs":
+                command = (binary.with_name("ext4-to-ntfs"), target, "--verify-data")
+            else:
+                command = (binary, target, "--to", dest)
+                expect_error(*command, message=b"fs-verity integrity protection")
+            expect_error(*command, "--commit", message=b"fs-verity integrity protection")
+            assert checksum(target) == before
+            run(*command, "--commit", "--allow-lossy-metadata")
+            if dest == "ntfs":
+                assert run("ntfscat", target, "/protected") == b"integrity fixture" * 1024
+            else:
+                with mount(root / f"verity-{origin}-{dest}", target, dest) as result:
+                    assert (result / "protected").read_bytes() == b"integrity fixture" * 1024
+                    assert b"V" not in run("lsattr", "-d", result / "protected").split()[0]
+        print(f"Verified fs-verity loss consent and content read-back for {origin}", flush=True)
+
+
 def preserve_preallocation(root, binary, source_kind, destination_kind):
     root.mkdir()
     mib = 1024**2
@@ -608,6 +649,7 @@ def main():
         preserve_protection_and_empty_directory(root, binary)
         metadata_behavior(root, binary)
         project_and_directory_sync(root, binary)
+        verity_loss_guard(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
         publication_failures(root, binary)

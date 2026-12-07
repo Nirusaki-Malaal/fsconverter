@@ -14,6 +14,7 @@ const PRESERVED: IFlags = IFlags::IMMUTABLE
 const OPEN_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+const VERITY: IFlags = IFlags::from_bits_retain(0x0010_0000);
 const CASEFOLD: IFlags = IFlags::from_bits_retain(0x4000_0000);
 
 fn visit_flags(
@@ -39,12 +40,16 @@ fn visit_flags(
 
 pub fn check_ext4_flags(source: &Path, allow_loss: bool) -> io::Result<()> {
     let mut journaling = None;
+    let mut verity = None;
     visit_flags(source, |path, flags| {
         if flags.contains(CASEFOLD) {
             return Err(super::invalid(format!(
                 "casefolded ext4 directory cannot retain case-insensitive lookup on Btrfs: {:?}",
                 path
             )));
+        }
+        if flags.contains(VERITY) && verity.is_none() {
+            verity = Some(path.to_owned());
         }
         if flags.contains(IFlags::JOURNALING) && journaling.is_none() {
             journaling = Some(path.to_owned());
@@ -54,25 +59,44 @@ pub fn check_ext4_flags(source: &Path, allow_loss: bool) -> io::Result<()> {
     if let Some(path) = journaling {
         let message =
             format!("ext4 journal-data flag (+j) on {path:?} cannot be preserved on Btrfs");
-        if !allow_loss {
-            return Err(super::invalid(format!(
-                "{message}. Pass --allow-lossy-metadata to proceed"
-            )));
-        }
-        eprintln!("WARNING: {message}");
+        confirm_loss(&message, allow_loss)?;
+    }
+    if let Some(path) = verity {
+        confirm_loss(
+            &format!("fs-verity integrity protection on {path:?} cannot be retained"),
+            allow_loss,
+        )?;
     }
     Ok(())
 }
 
-pub fn check_btrfs_flags(source: &Path, to_ntfs: bool) -> io::Result<()> {
+fn confirm_loss(message: &str, allow_loss: bool) -> io::Result<()> {
+    if !allow_loss {
+        return Err(super::invalid(format!(
+            "{message}. Pass --allow-lossy-metadata to proceed"
+        )));
+    }
+    eprintln!("WARNING: {message}");
+    Ok(())
+}
+
+pub fn check_btrfs_flags(source: &Path, to_ntfs: bool, allow_loss: bool) -> io::Result<()> {
+    let mut reported_verity = false;
     visit_flags(source, |path, flags| {
-        if flags.contains(IFlags::NOCOW) {
+        if flags.contains(VERITY) && !reported_verity {
+            confirm_loss(
+                &format!("fs-verity integrity protection on {path:?} cannot be retained"),
+                allow_loss,
+            )?;
+            reported_verity = true;
+        }
+        if !allow_loss && flags.contains(IFlags::NOCOW) {
             return Err(super::invalid(format!(
                 "Btrfs no-copy-on-write flag (+C) on {:?} cannot be preserved. Pass --allow-lossy-metadata to proceed",
                 path
             )));
         }
-        if to_ntfs && flags.contains(IFlags::DIRSYNC) {
+        if !allow_loss && to_ntfs && flags.contains(IFlags::DIRSYNC) {
             return Err(super::invalid(format!(
                 "Btrfs directory synchronous-update flag (+D) on {path:?} cannot be preserved on NTFS. Pass --allow-lossy-metadata to proceed"
             )));

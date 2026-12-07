@@ -249,11 +249,10 @@ fn ntfs_to_btrfs(
 
 fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
     ensure_no_subvolumes(source)?;
-    if !options.allow_lossy_metadata {
-        super::protection::check_btrfs_flags(source, options.destination == Filesystem::Ntfs)?;
-        if options.destination == Filesystem::Ntfs {
-            super::reservations::transfer(source, None)?;
-        }
+    let to_ntfs = options.destination == Filesystem::Ntfs;
+    super::protection::check_btrfs_flags(source, to_ntfs, options.allow_lossy_metadata)?;
+    if to_ntfs && !options.allow_lossy_metadata {
+        super::reservations::transfer(source, None)?;
     }
     Ok(())
 }

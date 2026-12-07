@@ -30,6 +30,7 @@ const EXT4_FEATURE_RO_COMPAT_SPARSE_SUPER: u32 = 0x0001;
 const EXT4_FEATURE_RO_COMPAT_BIGALLOC: u32 = 0x0200;
 const EXT4_FEATURE_COMPAT_SPARSE_SUPER2: u32 = 0x0200;
 
+const EXT4_VERITY_FL: u32 = 0x0010_0000;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXT4_BG_BLOCK_UNINIT: u16 = 0x0002;
@@ -114,6 +115,7 @@ pub struct Ext4ScanResult {
     pub skipped_special: usize,
     pub metadata_loss: usize,
     pub preallocated_files: usize,
+    pub verity_files: usize,
 }
 
 #[inline]
@@ -956,6 +958,7 @@ impl<'a> Ext4Reader<'a> {
         let mut stack: Vec<u32> = vec![EXT4_ROOT_INO];
         let mut skipped_special = 0usize;
         let mut preallocated_files = 0usize;
+        let mut verity_files = 0usize;
 
         while let Some(ino) = stack.pop() {
             if !visited.insert(ino) {
@@ -994,6 +997,7 @@ impl<'a> Ext4Reader<'a> {
                     FsNodeKind::Dir { children }
                 }
                 S_IFREG => {
+                    verity_files += usize::from(u32_le(&raw, 0x20) & EXT4_VERITY_FL != 0);
                     if has_inline_data(&raw) {
                         FsNodeKind::File {
                             size: file_size,
@@ -1101,6 +1105,7 @@ impl<'a> Ext4Reader<'a> {
             skipped_special,
             metadata_loss,
             preallocated_files,
+            verity_files,
         })
     }
 }

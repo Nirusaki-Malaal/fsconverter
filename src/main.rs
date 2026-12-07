@@ -258,6 +258,12 @@ fn convert_image(
             scan.preallocated_files
         ));
     }
+    if scan.verity_files > 0 {
+        losses.push(format!(
+            "{} files have fs-verity integrity protection",
+            scan.verity_files
+        ));
+    }
     if !losses.is_empty() {
         let message = losses.join(". ");
         if matches!(
