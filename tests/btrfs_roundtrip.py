@@ -486,6 +486,52 @@ def verity_loss_guard(root, binary):
         print(f"Verified fs-verity loss consent and content read-back for {origin}", flush=True)
 
 
+def btrfs_quota_and_compression(root, binary):
+    payload = b"compressed or quota-controlled payload" * 32768
+    for mode in ("qgroups", "squotas", "compression"):
+        image = root / f"btrfs-{mode}.img"
+        sparse_image(image, 256)
+        run("mkfs.btrfs", "-q", "-K", image)
+        with mount(root / f"btrfs-{mode}-source", image, "btrfs", writable=True) as src:
+            path = src / "payload"
+            if mode == "compression":
+                path.touch()
+                run("btrfs", "property", "set", path, "compression", "zstd")
+                os.setxattr(path, "user.converter", b"keep ordinary xattrs")
+                run("setfacl", "-m", "u:12345:r--", path)
+                assert os.getxattr(path, "btrfs.compression") == b"zstd"
+                error = b"Btrfs compression policy"
+            else:
+                opts = ("--simple",) if mode == "squotas" else ()
+                run("btrfs", "quota", "enable", *opts, src)
+                if mode == "qgroups":
+                    run("btrfs", "quota", "rescan", "-w", src)
+                run("btrfs", "qgroup", "limit", "16M", src)
+                error = b"Btrfs quota configuration and limits"
+            path.write_bytes(payload)
+
+        for target in ("ext4", "ntfs"):
+            copy = root / f"btrfs-{mode}-to-{target}.img"
+            run("cp", "--sparse=always", image, copy)
+            before = checksum(copy)
+            for flags in ((), ("--commit",)):
+                expect_error(binary, copy, "--to", target, *flags, message=error)
+            assert checksum(copy) == before
+            run(binary, copy, "--to", target, "--allow-lossy-metadata")
+            convert(binary, copy, target, "--allow-lossy-metadata")
+            if target == "ntfs":
+                assert run("ntfscat", copy, "/payload") == payload
+            else:
+                with mount(root / f"btrfs-{mode}-dest", copy, "ext4") as dst:
+                    path = dst / "payload"
+                    assert path.read_bytes() == payload
+                    if mode == "compression":
+                        assert os.getxattr(path, "user.converter") == b"keep ordinary xattrs"
+                        assert b"user:12345:r--" in run("getfacl", "-n", path)
+                        assert "btrfs.compression" not in os.listxattr(path)
+    print("Verified Btrfs qgroup and simple quota loss consent and compressed data copies", flush=True)
+
+
 def preserve_preallocation(root, binary, source_kind, destination_kind):
     root.mkdir()
     mib = 1024**2
@@ -650,6 +696,7 @@ def main():
         metadata_behavior(root, binary)
         project_and_directory_sync(root, binary)
         verity_loss_guard(root, binary)
+        btrfs_quota_and_compression(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
         publication_failures(root, binary)

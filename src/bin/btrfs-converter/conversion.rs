@@ -13,7 +13,7 @@ use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedIm
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
 use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
 
-use super::filesystem::{capture, ensure_no_subvolumes, Filesystem};
+use super::filesystem::{capture, ensure_no_subvolumes, has_btrfs_quotas, Filesystem};
 use super::mount::LoopMount;
 use super::{invalid, Options};
 
@@ -58,6 +58,15 @@ pub fn run(options: Options) -> io::Result<()> {
             }
             eprintln!("WARNING: {message}");
         }
+    }
+    if origin == Filesystem::Btrfs && has_btrfs_quotas(&source.path)? {
+        let message = "Btrfs quota configuration and limits cannot be retained";
+        if !options.allow_lossy_metadata {
+            return Err(invalid(format!(
+                "{message}. Pass --allow-lossy-metadata to proceed"
+            )));
+        }
+        eprintln!("WARNING: {message}");
     }
     if !options.commit {
         match origin {
@@ -198,7 +207,7 @@ fn native_ext4_to_btrfs(
             .set_modified(original_root.modified()?),
     )?;
     super::protection::preserve(original.path(), converted.path())?;
-    verify_tree(original.path(), converted.path(), true)?;
+    verify_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
     converted.close()?;
     original.close()
 }
@@ -241,7 +250,7 @@ fn ntfs_to_btrfs(
     }
     run_tool(mkfs.arg(staged.path()))?;
     let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
-    copy_tree(original.path(), converted.path(), false)?;
+    copy_tree(original.path(), converted.path(), TreeAttributes::None)?;
     super::ntfs_import::restore_metadata(original.path(), converted.path())?;
     converted.close()?;
     original.close()
@@ -332,12 +341,12 @@ fn populate_ext4(
     run_tool(cmd.arg(image))?;
     let mut converted = LoopMount::open(image, Filesystem::Ext4, true)?;
     fs::remove_dir(converted.path().join("lost+found"))?;
-    sync_tree(source, converted.path(), true)?;
+    sync_tree(source, converted.path(), TreeAttributes::BtrfsExport)?;
     if preserve_reservations {
         super::reservations::transfer(source, Some(converted.path()))?;
     }
     super::protection::preserve(source, converted.path())?;
-    verify_tree(source, converted.path(), true)?;
+    verify_tree(source, converted.path(), TreeAttributes::BtrfsExport)?;
     let times = super::timestamps::collect(source, converted.path())?;
     converted.close()?;
     super::timestamps::apply(image, &times)
@@ -349,7 +358,14 @@ fn trailing_slash(path: &Path) -> OsString {
     str
 }
 
-fn rsync_command(posix_attrs: bool) -> Command {
+#[derive(Clone, Copy)]
+enum TreeAttributes {
+    None,
+    Posix,
+    BtrfsExport,
+}
+
+fn rsync_command(attributes: TreeAttributes) -> Command {
     let mut cmd = Command::new("rsync");
     cmd.args([
         "-aHS",
@@ -358,29 +374,41 @@ fn rsync_command(posix_attrs: bool) -> Command {
         "--open-noatime",
         "--modify-window=-1",
     ]);
-    if posix_attrs {
-        cmd.args(["-A", "-X"]);
+    match attributes {
+        TreeAttributes::None => {}
+        TreeAttributes::Posix => {
+            cmd.args(["-A", "-X"]);
+        }
+        TreeAttributes::BtrfsExport => {
+            // Custom xattr rules replace rsync's default namespace filter.
+            cmd.args([
+                "-A",
+                "-X",
+                "--filter=-x system.*",
+                "--filter=-x btrfs.compression",
+            ]);
+        }
     }
     cmd
 }
 
-fn copy_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {
-    sync_tree(source, destination, posix_attrs)?;
-    verify_tree(source, destination, posix_attrs)
+fn copy_tree(source: &Path, destination: &Path, attributes: TreeAttributes) -> io::Result<()> {
+    sync_tree(source, destination, attributes)?;
+    verify_tree(source, destination, attributes)
 }
 
-fn sync_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {
+fn sync_tree(source: &Path, destination: &Path, attributes: TreeAttributes) -> io::Result<()> {
     run_tool(
-        rsync_command(posix_attrs)
+        rsync_command(attributes)
             .arg("--")
             .arg(trailing_slash(source))
             .arg(trailing_slash(destination)),
     )
 }
 
-fn verify_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {
+fn verify_tree(source: &Path, destination: &Path, attributes: TreeAttributes) -> io::Result<()> {
     let result = capture(
-        rsync_command(posix_attrs)
+        rsync_command(attributes)
             .args([
                 "--dry-run",
                 "--checksum",

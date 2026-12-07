@@ -127,6 +127,28 @@ fn check_btrfs(path: &Path) -> io::Result<()> {
     )
 }
 
+pub fn has_btrfs_quotas(image: &Path) -> io::Result<bool> {
+    // Both full qgroups and simple quotas have a quota tree. Inspect the
+    // offline image so this does not depend on a mounted filesystem's sysfs ABI.
+    let result = capture(
+        Command::new("btrfs")
+            .args(["inspect-internal", "dump-tree", "--roots", "--noscan"])
+            .arg(image),
+    )?;
+    let roots = String::from_utf8_lossy(&result.stdout);
+    if !roots.lines().any(|line| line.starts_with("root tree:")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "could not read Btrfs tree roots",
+        ));
+    }
+    Ok(roots.lines().any(|line| {
+        line.starts_with("quota tree key ")
+            || line.contains("(QUOTA_TREE ROOT_ITEM ")
+            || line.contains("(8 ROOT_ITEM ")
+    }))
+}
+
 pub fn ensure_no_subvolumes(root: &Path) -> io::Result<()> {
     let result = capture(
         Command::new("btrfs")

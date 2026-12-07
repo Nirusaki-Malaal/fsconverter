@@ -82,6 +82,7 @@ fn confirm_loss(message: &str, allow_loss: bool) -> io::Result<()> {
 
 pub fn check_btrfs_flags(source: &Path, to_ntfs: bool, allow_loss: bool) -> io::Result<()> {
     let mut reported_verity = false;
+    let mut reported_compression = false;
     visit_flags(source, |path, flags| {
         if flags.contains(VERITY) && !reported_verity {
             confirm_loss(
@@ -89,6 +90,16 @@ pub fn check_btrfs_flags(source: &Path, to_ntfs: bool, allow_loss: bool) -> io::
                 allow_loss,
             )?;
             reported_verity = true;
+        }
+        if !reported_compression
+            && (flags.contains(IFlags::COMPRESSED)
+                || xattr::get(source.join(path), "btrfs.compression")?.is_some())
+        {
+            confirm_loss(
+                &format!("Btrfs compression policy on {path:?} cannot be retained"),
+                allow_loss,
+            )?;
+            reported_compression = true;
         }
         if !allow_loss && flags.contains(IFlags::NOCOW) {
             return Err(super::invalid(format!(
