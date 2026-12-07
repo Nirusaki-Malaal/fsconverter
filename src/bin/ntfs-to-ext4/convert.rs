@@ -58,6 +58,8 @@ pub fn convert(options: Options) -> io::Result<()> {
         "-q",
         "-b",
         "4096",
+        "-I",
+        "256",
         "-m",
         "0",
         "-E",

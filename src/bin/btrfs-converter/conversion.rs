@@ -242,7 +242,11 @@ fn ext4_to_btrfs(
         let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
         sync_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
         super::reservations::transfer(original.path(), Some(converted.path()))?;
-        super::tree_metadata::restore(original.path(), converted.path(), |_, _, _| Ok(()))?;
+        super::tree_metadata::restore(
+            original.path(),
+            converted.path(),
+            super::tree_metadata::restore_posix_times,
+        )?;
         verify_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
         super::protection::preserve(original.path(), converted.path())?;
         converted.close()?;
@@ -318,7 +322,11 @@ fn native_ext4_to_btrfs(
         restore_posix_attributes(original.path(), converted.path())?;
     }
     super::reservations::transfer(original.path(), Some(converted.path()))?;
-    super::tree_metadata::restore(original.path(), converted.path(), |_, _, _| Ok(()))?;
+    super::tree_metadata::restore(
+        original.path(),
+        converted.path(),
+        super::tree_metadata::restore_posix_times,
+    )?;
     verify_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
     super::protection::preserve(original.path(), converted.path())?;
     converted.close()?;
@@ -373,7 +381,11 @@ fn ntfs_to_btrfs(
     staged.file().set_len(size)?;
     format_btrfs(staged.path(), size, label, None)?;
     let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
-    copy_tree(original.path(), converted.path(), TreeAttributes::None)?;
+    copy_tree(
+        original.path(),
+        converted.path(),
+        TreeAttributes::NtfsImport,
+    )?;
     super::ntfs_import::restore_metadata(original.path(), converted.path())?;
     converted.close()?;
     original.close()
@@ -407,6 +419,7 @@ fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
     if to_ntfs && !options.allow_lossy_metadata {
         super::reservations::transfer(source, None)?;
     }
+    super::timestamps::preflight(source)?;
     Ok(())
 }
 
@@ -544,6 +557,8 @@ fn populate_ext4(
         "-q",
         "-b",
         "4096",
+        "-I",
+        "256",
         "-m",
         "0",
         "-O",
@@ -578,7 +593,7 @@ fn trailing_slash(path: &Path) -> OsString {
 
 #[derive(Clone, Copy)]
 enum TreeAttributes {
-    None,
+    NtfsImport,
     Posix,
     BtrfsExport,
 }
@@ -593,7 +608,10 @@ fn rsync_command(attributes: TreeAttributes) -> Command {
         "--modify-window=-1",
     ]);
     match attributes {
-        TreeAttributes::None => {}
+        TreeAttributes::NtfsImport => {
+            // The importer sets times from the raw NTFS fields.
+            cmd.args(["--no-times", "--no-atimes"]);
+        }
         TreeAttributes::Posix => {
             cmd.args(["-A", "-X"]);
         }
@@ -634,8 +652,13 @@ fn restore_posix_attributes(source: &Path, destination: &Path) -> io::Result<()>
 }
 
 fn verify_tree(source: &Path, destination: &Path, attributes: TreeAttributes) -> io::Result<()> {
+    let mut command = rsync_command(attributes);
+    if matches!(attributes, TreeAttributes::BtrfsExport) {
+        // This stage restores and verifies timestamps offline after unmounting.
+        command.args(["--no-times", "--no-atimes"]);
+    }
     let result = capture(
-        rsync_command(attributes)
+        command
             .args([
                 "--dry-run",
                 "--checksum",

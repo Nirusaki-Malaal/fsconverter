@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, Metadata};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -10,65 +10,90 @@ use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
 
 use super::tree_metadata::InodePairs;
 
-fn inode_time(seconds: i64, nanos: i64, path: &Path) -> io::Result<InodeTime> {
-    if !(i64::from(i32::MIN)..=0x37fff_ffff).contains(&seconds)
-        || !(0..1_000_000_000).contains(&nanos)
-    {
+fn checked_time(seconds: i64, nanos: u32, field: &str, path: &Path) -> io::Result<InodeTime> {
+    let time = InodeTime { seconds, nanos };
+    if !time.fits_ext4() {
         return Err(super::invalid(format!(
-            "timestamp outside the ext4 range on {path:?}"
+            "{field} timestamp outside the ext4 range on {path:?}"
         )));
     }
-    Ok(InodeTime {
-        seconds,
-        nanos: nanos as u32,
+    Ok(time)
+}
+
+fn source_times(input: &Metadata, path: &Path) -> io::Result<InodeTimes> {
+    let created = input.created().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("could not read creation time of {path:?}: {err}"),
+        )
+    })?;
+    let nanos = match created.duration_since(UNIX_EPOCH) {
+        Ok(delta) => delta.as_nanos() as i128,
+        Err(err) => -(err.duration().as_nanos() as i128),
+    };
+    let seconds = i64::try_from(nanos.div_euclid(1_000_000_000)).map_err(io::Error::other)?;
+    Ok(InodeTimes {
+        created: checked_time(
+            seconds,
+            nanos.rem_euclid(1_000_000_000) as u32,
+            "creation",
+            path,
+        )?,
+        accessed: checked_time(input.atime(), input.atime_nsec() as u32, "access", path)?,
+        modified: checked_time(
+            input.mtime(),
+            input.mtime_nsec() as u32,
+            "modification",
+            path,
+        )?,
+        changed: checked_time(
+            input.ctime(),
+            input.ctime_nsec() as u32,
+            "inode change",
+            path,
+        )?,
     })
 }
 
-pub fn collect(source: &Path, target: &Path) -> io::Result<HashMap<u32, InodeTimes>> {
-    let mut pending = vec![source.to_path_buf()];
-    let mut times = HashMap::new();
-    let mut links = InodePairs::default();
+fn visit_source(
+    root: &Path,
+    mut visitor: impl FnMut(&Metadata, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
-        let input = path.symlink_metadata()?;
-        if input.is_dir() {
+        let metadata = path.symlink_metadata()?;
+        let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+        visitor(&metadata, relative)?;
+        if metadata.is_dir() {
             for entry in path.read_dir()? {
                 pending.push(entry?.path());
             }
         }
-
-        let relative = path.strip_prefix(source).map_err(io::Error::other)?;
-        let output = target.join(relative).symlink_metadata()?;
-        if !links.record(&input, output.ino(), relative)? {
-            continue;
-        }
-        let inode = u32::try_from(output.ino()).map_err(io::Error::other)?;
-        let created = input.created().map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("could not read creation time of {relative:?}: {err}"),
-            )
-        })?;
-        let nanos = match created.duration_since(UNIX_EPOCH) {
-            Ok(delta) => delta.as_nanos() as i128,
-            Err(err) => -(err.duration().as_nanos() as i128),
-        };
-        let seconds = nanos.div_euclid(1_000_000_000);
-        if !(i128::from(i32::MIN)..=0x37fff_ffff).contains(&seconds) {
-            return Err(super::invalid(format!(
-                "creation timestamp outside the ext4 range on {relative:?}"
-            )));
-        }
-        let desired = InodeTimes {
-            created: InodeTime {
-                seconds: seconds as i64,
-                nanos: nanos.rem_euclid(1_000_000_000) as u32,
-            },
-            accessed: inode_time(input.atime(), input.atime_nsec(), relative)?,
-            modified: inode_time(input.mtime(), input.mtime_nsec(), relative)?,
-            changed: inode_time(input.ctime(), input.ctime_nsec(), relative)?,
-        };
-        times.insert(inode, desired);
     }
+    Ok(())
+}
+
+pub fn preflight(source: &Path) -> io::Result<()> {
+    let mut checked = HashSet::new();
+    visit_source(source, |input, relative| {
+        if checked.insert(input.ino()) {
+            source_times(input, relative)?;
+        }
+        Ok(())
+    })
+}
+
+pub fn collect(source: &Path, target: &Path) -> io::Result<HashMap<u32, InodeTimes>> {
+    let mut times = HashMap::new();
+    let mut links = InodePairs::default();
+    visit_source(source, |input, relative| {
+        let output = target.join(relative).symlink_metadata()?;
+        if links.record(input, output.ino(), relative)? {
+            let inode = u32::try_from(output.ino()).map_err(io::Error::other)?;
+            times.insert(inode, source_times(input, relative)?);
+        }
+        Ok(())
+    })?;
     Ok(times)
 }
 

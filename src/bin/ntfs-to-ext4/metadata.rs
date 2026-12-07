@@ -4,45 +4,23 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
-use ext4_to_ntfs::dos_attributes;
 use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, record_timestamps};
-use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
+use ext4_to_ntfs::ext4::{Ext4Reader, InodeTimes};
+use ext4_to_ntfs::{dos_attributes, ntfs_times};
 
 const EXT4_ROOT: u32 = 2;
-const EPOCH_DELTA: i64 = 11_644_473_600;
-const TICKS_PER_SECOND: u64 = 10_000_000;
-
-fn from_filetime(ticks: u64) -> io::Result<InodeTime> {
-    let seconds = (ticks / TICKS_PER_SECOND) as i64 - EPOCH_DELTA;
-    if !(i64::from(i32::MIN)..=0x37fff_ffff).contains(&seconds) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NTFS timestamp is outside the ext4 timestamp range",
-        ));
-    }
-    Ok(InodeTime {
-        seconds,
-        nanos: (ticks % TICKS_PER_SECOND) as u32 * 100,
-    })
-}
-
 fn read_source_times(path: &Path) -> io::Result<InodeTimes> {
-    let raw = xattr::get(path, "system.ntfs_times")?
-        .filter(|raw| raw.len() == 32)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing NTFS timestamps"))?;
-    let mut times = raw.chunks_exact(8).map(|bytes| {
-        from_filetime(u64::from_ne_bytes(
-            bytes.try_into().expect("eight-byte timestamp"),
-        ))
-    });
-    let [created, modified, accessed, changed] =
-        std::array::from_fn(|_| times.next().expect("four timestamps"));
-    Ok(InodeTimes {
-        created: created?,
-        modified: modified?,
-        accessed: accessed?,
-        changed: changed?,
-    })
+    let times = ntfs_times::read(path)?;
+    if [times.created, times.accessed, times.modified, times.changed]
+        .into_iter()
+        .all(|time| time.fits_ext4())
+    {
+        return Ok(times);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "NTFS timestamp is outside the ext4 timestamp range",
+    ))
 }
 
 fn read_directory_matches(

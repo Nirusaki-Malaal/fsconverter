@@ -762,6 +762,65 @@ def ext4_protected_root(root, binary):
     print("Verified native conversion of immutable and append-only ext4 roots", flush=True)
 
 
+def btrfs_export_timestamp_boundaries(root, binary):
+    cases = {
+        "minimum": (-2_147_483_648 * 10**9 + 123_456_700, -1),
+        "maximum": (0x37fff_ffff * 10**9 + 456_789_100, 0x37fff_ffff * 10**9 + 999_999_900),
+    }
+    image = root / "time-boundaries.img"
+    sparse_image(image, 256)
+    run("mkfs.btrfs", "-q", "-K", image)
+    with mount(root / "time-boundaries-source", image, "btrfs", writable=True) as source:
+        for name, times in cases.items():
+            path = source / name
+            path.write_bytes(name.encode())
+            os.utime(path, ns=times)
+            st = path.stat()
+            assert (st.st_atime_ns, st.st_mtime_ns) == times
+
+    ntfs = root / "time-boundaries.ntfs"
+    run("cp", "--sparse=always", image, ntfs)
+    convert(binary, ntfs, "ntfs")
+    convert(binary, image, "ext4")
+    mounted = root / "time-boundaries-ntfs"
+    mounted.mkdir()
+    run("ntfs-3g", "-o", "ro,norecover", ntfs, mounted)
+    try:
+        for name, times in cases.items():
+            _, modified, accessed, _ = struct.unpack(
+                "=QQQQ", os.getxattr(mounted / name, "system.ntfs_times")
+            )
+            expected = tuple(116_444_736_000_000_000 + value // 100 for value in times)
+            assert (accessed, modified) == expected, (name, accessed, modified, expected)
+    finally:
+        run("fusermount3", "-u", mounted)
+    with mount(root / "time-boundaries-ext4", image, "ext4") as dest:
+        for name, times in cases.items():
+            st = (dest / name).stat()
+            assert (st.st_atime_ns, st.st_mtime_ns) == times
+
+    imported = root / "time-boundaries-import.img"
+    convert(binary, ntfs, "btrfs", "--allow-lossy-metadata")
+    with mount(imported, ntfs, "btrfs") as dest:
+        for name, times in cases.items():
+            st = (dest / name).stat()
+            assert (st.st_atime_ns, st.st_mtime_ns) == tuple(value // 100 * 100 for value in times)
+
+    invalid_image = root / "time-out-of-range.img"
+    sparse_image(invalid_image, 256)
+    run("mkfs.btrfs", "-q", "-K", invalid_image)
+    with mount(root / "time-out-of-range-source", invalid_image, "btrfs", writable=True) as source:
+        (source / "early").touch()
+        os.utime(source / "early", ns=(-2_208_988_800 * 10**9, 0))
+    before = checksum(invalid_image)
+    for kind in ("ext4", "ntfs"):
+        for flags in ((), ("--commit",)):
+            expect_error(binary, invalid_image, "--to", kind, *flags,
+                         message=b'access timestamp outside the ext4 range on "early"')
+        assert checksum(invalid_image) == before
+    print("Verified Btrfs timestamp boundaries through ext4 and an NTFS round trip", flush=True)
+
+
 def preserve_preallocation(root, binary, source_kind, destination_kind):
     root.mkdir()
     mib = 1024**2
@@ -1090,6 +1149,7 @@ def main():
         ext4_copy_only_layouts(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
+        btrfs_export_timestamp_boundaries(root, binary)
         btrfs_ntfs_metadata_preflight(root, binary)
         ntfs_filename_boundaries(root, binary)
         verify_staged_link_identity(root, binary)

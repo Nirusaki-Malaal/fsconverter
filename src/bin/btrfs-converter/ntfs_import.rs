@@ -3,7 +3,9 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use ext4_to_ntfs::dos_attributes;
+use ext4_to_ntfs::ext4::InodeTime;
+use ext4_to_ntfs::{dos_attributes, ntfs_times};
+use rustix::fs::{Timespec, Timestamps};
 
 fn restore_dos_attributes(path: &Path, output: &Path, regular: bool) -> io::Result<()> {
     let flags = dos_attributes::read_import_flags(path)?;
@@ -31,5 +33,17 @@ fn restore_dos_attributes(path: &Path, output: &Path, regular: bool) -> io::Resu
 }
 
 pub fn restore_metadata(source: &Path, destination: &Path) -> io::Result<()> {
-    super::tree_metadata::restore(source, destination, restore_dos_attributes)
+    super::tree_metadata::restore(source, destination, |path, output, input| {
+        restore_dos_attributes(path, output, input.is_file())?;
+        let times = ntfs_times::read(path)?;
+        let timespec = |time: InodeTime| Timespec {
+            tv_sec: time.seconds,
+            tv_nsec: time.nanos as _,
+        };
+        let stamp = Timestamps {
+            last_access: timespec(times.accessed),
+            last_modification: timespec(times.modified),
+        };
+        super::tree_metadata::set_times(output, &stamp)
+    })
 }

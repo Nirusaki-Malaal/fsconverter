@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rustix::fs::{utimensat, AtFlags, Timespec, Timestamps, CWD};
 
-fn copy_times(input: &Metadata, output: &Path) -> io::Result<()> {
+pub fn restore_posix_times(_: &Path, output: &Path, input: &Metadata) -> io::Result<()> {
     let times = Timestamps {
         last_access: Timespec {
             tv_sec: input.atime(),
@@ -17,18 +17,21 @@ fn copy_times(input: &Metadata, output: &Path) -> io::Result<()> {
             tv_nsec: input.mtime_nsec() as _,
         },
     };
+    set_times(output, &times)
+}
+
+pub fn set_times(output: &Path, times: &Timestamps) -> io::Result<()> {
     let current = output.symlink_metadata()?;
-    if same_times(input, &current) {
+    if has_times(&current, times) {
         return Ok(());
     }
-
-    // Native conversion may have already set these flags. The caller restores
-    // source flags after metadata updates, before the private stage is published.
-    if input.is_file() || input.is_dir() {
+    // Native conversion may have set these flags. The ext4 conversion restores
+    // them after metadata updates and before publication.
+    if current.is_file() || current.is_dir() {
         super::protection::clear_write_protection(output)?;
     }
-    utimensat(CWD, output, &times, AtFlags::SYMLINK_NOFOLLOW)?;
-    if !same_times(input, &output.symlink_metadata()?) {
+    utimensat(CWD, output, times, AtFlags::SYMLINK_NOFOLLOW)?;
+    if !has_times(&output.symlink_metadata()?, times) {
         return Err(io::Error::other(format!(
             "imported timestamps differ on {output:?}"
         )));
@@ -36,9 +39,11 @@ fn copy_times(input: &Metadata, output: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn same_times(a: &Metadata, b: &Metadata) -> bool {
-    (a.atime(), a.atime_nsec(), a.mtime(), a.mtime_nsec())
-        == (b.atime(), b.atime_nsec(), b.mtime(), b.mtime_nsec())
+fn has_times(metadata: &Metadata, times: &Timestamps) -> bool {
+    metadata.atime() == times.last_access.tv_sec
+        && metadata.atime_nsec() == times.last_access.tv_nsec as i64
+        && metadata.mtime() == times.last_modification.tv_sec
+        && metadata.mtime_nsec() == times.last_modification.tv_nsec as i64
 }
 
 #[derive(Default)]
@@ -72,7 +77,7 @@ impl InodePairs {
 pub fn restore(
     source: &Path,
     destination: &Path,
-    mut restore_entry: impl FnMut(&Path, &Path, bool) -> io::Result<()>,
+    mut restore_entry: impl FnMut(&Path, &Path, &Metadata) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut pending = vec![source.to_owned()];
     let mut links = InodePairs::default();
@@ -89,8 +94,7 @@ pub fn restore(
         if !links.record(&input, target, relative)? {
             continue;
         }
-        restore_entry(&path, &output, input.is_file())?;
-        copy_times(&input, &output)?;
+        restore_entry(&path, &output, &input)?;
     }
     Ok(())
 }

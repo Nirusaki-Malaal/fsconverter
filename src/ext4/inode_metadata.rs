@@ -8,6 +8,12 @@ pub struct InodeTime {
     pub nanos: u32,
 }
 
+impl InodeTime {
+    pub fn fits_ext4(self) -> bool {
+        (i64::from(i32::MIN)..=0x37fff_ffff).contains(&self.seconds) && self.nanos < 1_000_000_000
+    }
+}
+
 pub(super) fn inode_extra_end(raw: &[u8]) -> io::Result<usize> {
     if raw.len() == 128 {
         return Ok(128);
