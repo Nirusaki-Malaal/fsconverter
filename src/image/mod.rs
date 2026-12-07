@@ -5,3 +5,4 @@ pub(crate) mod block;
 pub mod checks;
 pub mod inode_pairs;
 pub mod io;
+pub mod partition_journal;

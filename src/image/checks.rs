@@ -4,6 +4,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
+use crate::filesystems::ext4::EXT4_FEATURE_INCOMPAT_64BIT;
 use crate::image::io::{copy_image, run_tool, LockedSource};
 
 // ext4's read-only compatibility bits for persistent quota metadata.
@@ -22,6 +23,7 @@ pub fn ext4_quota_features(ro_compat: u32) -> Option<&'static str> {
 
 pub struct Ext4Layout {
     pub block_size: u64,
+    pub filesystem_bytes: u64,
     pub incompat: u32,
     pub ro_compat: u32,
 }
@@ -39,9 +41,19 @@ pub fn read_ext4_layout(file: &File) -> io::Result<Ext4Layout> {
         .checked_shl(feature_word(0x18))
         .filter(|size| *size <= 64 * 1024)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 block size"))?;
+    let incompat = feature_word(0x60);
+    let mut blocks = u64::from(feature_word(0x04));
+    if incompat & EXT4_FEATURE_INCOMPAT_64BIT != 0 {
+        blocks |= u64::from(feature_word(0x150)) << 32;
+    }
+    let filesystem_bytes = blocks
+        .checked_mul(block_size)
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 volume size"))?;
     Ok(Ext4Layout {
         block_size,
-        incompat: feature_word(0x60),
+        filesystem_bytes,
+        incompat,
         ro_compat: feature_word(0x64),
     })
 }
