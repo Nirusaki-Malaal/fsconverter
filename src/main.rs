@@ -9,6 +9,7 @@ mod windows_names;
 use std::env;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process;
 use std::time::Instant;
@@ -69,10 +70,10 @@ fn format_mib(bytes: u64) -> String {
 }
 
 fn run() -> io::Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() {
         usage();
-        process::exit(if args.is_empty() { 1 } else { 0 });
+        process::exit(1);
     }
 
     let mut target_path: Option<PathBuf> = None;
@@ -84,60 +85,57 @@ fn run() -> io::Result<()> {
     let mut verify_data = false;
     let mut manifest_path = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--commit" => commit = true,
-            "--allow-skipped" => allow_skipped = true,
-            "--allow-lossy-metadata" => allow_lossy_metadata = true,
-            "--verify-data" => verify_data = true,
-            "--dry-run" => commit = false,
-            "--source-timestamps" if manifest_path.is_none() => {
-                i += 1;
-                manifest_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+    let mut parse_flags = true;
+    while let Some(arg) = args.next() {
+        match (parse_flags, arg.to_str()) {
+            (true, Some("-h" | "--help")) => {
+                usage();
+                return Ok(());
+            }
+            (true, Some("--")) => parse_flags = false,
+            (true, Some("--commit")) => commit = true,
+            (true, Some("--allow-skipped")) => allow_skipped = true,
+            (true, Some("--allow-lossy-metadata")) => allow_lossy_metadata = true,
+            (true, Some("--verify-data")) => verify_data = true,
+            (true, Some("--dry-run")) => commit = false,
+            (true, Some("--source-timestamps")) if manifest_path.is_none() => {
+                manifest_path = Some(PathBuf::from(args.next().ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "missing source timestamp manifest path",
                     )
                 })?));
             }
-            "--label" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--label requires a value",
-                    ));
-                }
-                label = args[i].clone();
+            (true, Some("--label")) => {
+                label = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--label requires a UTF-8 value",
+                        )
+                    })?;
             }
-            "--temp-dir" => {
-                i += 1;
-                if i >= args.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "--temp-dir requires a value",
-                    ));
-                }
-                temp_dir = PathBuf::from(&args[i]);
+            (true, Some("--temp-dir")) => {
+                temp_dir = PathBuf::from(args.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--temp-dir requires a value")
+                })?);
             }
-            other if other.starts_with('-') => {
+            (true, _) if arg.as_bytes().starts_with(b"-") => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("unknown option: {other}"),
+                    format!("unknown option: {arg:?}"),
                 ));
             }
-            other => {
-                if target_path.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "only one target image/device path may be specified",
-                    ));
-                }
-                target_path = Some(PathBuf::from(other));
+            _ if target_path.is_none() => target_path = Some(PathBuf::from(arg)),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "only one target image/device path may be specified",
+                ));
             }
         }
-        i += 1;
     }
 
     let target_path = target_path

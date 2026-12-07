@@ -1145,6 +1145,48 @@ def races(root, binary, workers, interrupted):
                 run("umount", directory)
 
 
+def byte_named_image_paths(root, binary):
+    images = root / os.fsdecode(b"images-\xff")
+    images.mkdir()
+    scratch = images / os.fsdecode(b"scratch-\xfe")
+    scratch.mkdir()
+    tree = root / "byte-path-tree"
+    tree.mkdir()
+    payload = b"host image paths use raw bytes"
+    (tree / "payload").write_bytes(payload)
+    forward = binary.with_name("ext4-to-ntfs")
+    reverse = binary.with_name("ntfs-to-ext4")
+
+    ntfs = images / os.fsdecode(b"-to-ntfs-\xfd.img")
+    make_ext4(ntfs, tree, 128)
+    before = checksum(ntfs)
+    expect_error(forward, ntfs, "--label", b"bad-\xff", message=b"requires a UTF-8 value")
+    assert checksum(ntfs) == before
+    run(forward, "--commit", "--verify-data", "--temp-dir", scratch, "--", ntfs.name, cwd=images)
+    assert run("ntfscat", ntfs, "/payload") == payload
+
+    restored = images / os.fsdecode(b"restored-\xfc.img")
+    run(reverse, "--verify-data", ntfs, restored)
+    assert run("debugfs", "-R", "cat /payload", restored) == payload
+
+    linux = images / os.fsdecode(b"linux-\xfb.img")
+    make_ext4(linux, tree, 256)
+    convert(binary, linux, "btrfs")
+    with mount(root / "byte-path-linux", linux, "btrfs") as dest:
+        assert (dest / "payload").read_bytes() == payload
+
+    convert(binary, linux, "ext4")
+    assert run("debugfs", "-R", "cat /payload", linux) == payload
+
+    convert(binary, ntfs, "btrfs", "--allow-lossy-metadata", "--size-mib", "256")
+    with mount(root / "byte-path-ntfs", ntfs, "btrfs") as dest:
+        assert (dest / "payload").read_bytes() == payload
+
+    convert(binary, ntfs, "ntfs", "--allow-lossy-metadata")
+    assert run("ntfscat", ntfs, "/payload") == payload
+    print("Verified non-UTF-8 host image paths across all six conversions", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=Path, required=True)
@@ -1154,6 +1196,7 @@ def main():
     binary = args.binaries.resolve() / "btrfs-converter"
     with tempfile.TemporaryDirectory(prefix="btrfs-converter-test-") as name:
         root = Path(name)
+        byte_named_image_paths(root, binary)
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)
         ntfs_dos_attributes(root, binary)
