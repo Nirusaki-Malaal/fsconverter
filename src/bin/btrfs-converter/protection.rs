@@ -116,6 +116,17 @@ pub fn check_btrfs_flags(source: &Path, to_ntfs: bool, allow_loss: bool) -> io::
     })
 }
 
+pub fn clear_write_protections(root: &Path) -> io::Result<()> {
+    let protection = IFlags::IMMUTABLE | IFlags::APPEND;
+    visit_flags(root, |relative, flags| {
+        if flags.intersects(protection) {
+            let output = open(root.join(relative), OPEN_FLAGS, Mode::empty())?;
+            ioctl_setflags(&output, flags - protection)?;
+        }
+        Ok(())
+    })
+}
+
 pub fn preserve(source: &Path, destination: &Path) -> io::Result<()> {
     visit_flags(source, |relative, flags| {
         let desired = flags & PRESERVED;

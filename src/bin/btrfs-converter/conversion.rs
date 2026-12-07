@@ -7,9 +7,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
-use ext4_to_ntfs::ext4::BLOCK_SIZE;
+use ext4_to_ntfs::ext4::{BLOCK_SIZE, EXT4_FEATURE_INCOMPAT_EA_INODE};
 use ext4_to_ntfs::filesystem_checks::{
-    check_ext4, check_ntfs_shutdown, ext4_quota_features, read_ext4_ro_compat, read_label,
+    check_ext4, check_ntfs_shutdown, ext4_quota_features, read_ext4_feature_flags, read_label,
     EXT4_RO_COMPAT_QUOTA,
 };
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
@@ -52,7 +52,7 @@ pub fn run(options: Options) -> io::Result<()> {
 
     origin.check(&source.path)?;
     if origin == Filesystem::Ext4 {
-        if let Some(features) = ext4_quota_features(read_ext4_ro_compat(&source.file)?) {
+        if let Some(features) = ext4_quota_features(read_ext4_feature_flags(&source.file)?.1) {
             let message = format!("{features} cannot be retained on Btrfs");
             if !options.allow_lossy_metadata {
                 return Err(invalid(format!(
@@ -170,7 +170,9 @@ fn native_ext4_to_btrfs(
         staged.file().set_len(size)?;
         run_tool(Command::new("resize2fs").arg(staged.path()))?;
     }
-    if read_ext4_ro_compat(&source.file)? & EXT4_RO_COMPAT_QUOTA != 0 {
+    let (incompat, ro_compat) = read_ext4_feature_flags(&source.file)?;
+    let restore_xattrs = incompat & EXT4_FEATURE_INCOMPAT_EA_INODE != 0;
+    if ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
         // Native conversion can leave ext4's hidden quota inodes unlinked on Btrfs.
         // The source preflight already required consent to discard this configuration.
         run_tool(
@@ -178,10 +180,19 @@ fn native_ext4_to_btrfs(
                 .args(["-O", "^quota"])
                 .arg(staged.path()),
         )?;
+    }
+    if restore_xattrs {
+        remove_staged_ext4_xattrs(staged.path())?;
+    }
+    if restore_xattrs || ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
         check_ext4(staged.path())?;
     }
     let mut convert = Command::new("btrfs-convert");
     convert.arg("--no-progress");
+    if restore_xattrs {
+        // btrfs-convert cannot read all external ext4 xattr values itself.
+        convert.arg("--no-xattr");
+    }
     if !label.is_empty() {
         convert.arg("--label").arg(label);
     }
@@ -202,6 +213,9 @@ fn native_ext4_to_btrfs(
             .arg(converted.path())
             .arg(label),
     )?;
+    if restore_xattrs {
+        restore_posix_attributes(original.path(), converted.path())?;
+    }
     super::reservations::transfer(original.path(), Some(converted.path()))?;
     let original_root = original.path().metadata()?;
     File::open(converted.path())?.set_times(
@@ -213,6 +227,26 @@ fn native_ext4_to_btrfs(
     verify_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
     converted.close()?;
     original.close()
+}
+
+fn remove_staged_ext4_xattrs(image: &Path) -> io::Result<()> {
+    let mut staged = LoopMount::open(image, Filesystem::Ext4, true)?;
+    super::protection::clear_write_protections(staged.path())?;
+
+    // Removing the xattrs lets ext4 release its hidden value inodes. Skipping
+    // xattr import alone leaves those inodes unlinked in the converted Btrfs.
+    let mut pending = vec![staged.path().to_path_buf()];
+    while let Some(path) = pending.pop() {
+        if path.symlink_metadata()?.is_dir() {
+            for entry in path.read_dir()? {
+                pending.push(entry?.path());
+            }
+        }
+        for attr in xattr::list(&path)? {
+            xattr::remove(&path, &attr)?;
+        }
+    }
+    staged.close()
 }
 
 fn checked_ntfs_import(
@@ -440,6 +474,15 @@ fn sync_tree(source: &Path, destination: &Path, attributes: TreeAttributes) -> i
     run_tool(
         rsync_command(attributes)
             .arg("--")
+            .arg(trailing_slash(source))
+            .arg(trailing_slash(destination)),
+    )
+}
+
+fn restore_posix_attributes(source: &Path, destination: &Path) -> io::Result<()> {
+    run_tool(
+        rsync_command(TreeAttributes::Posix)
+            .args(["--existing", "--size-only", "--"])
             .arg(trailing_slash(source))
             .arg(trailing_slash(destination)),
     )

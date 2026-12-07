@@ -20,13 +20,17 @@ pub fn ext4_quota_features(ro_compat: u32) -> Option<&'static str> {
     }
 }
 
-pub fn read_ext4_ro_compat(file: &File) -> io::Result<u32> {
+/// Return the incompatible and read-only-compatible ext4 feature words.
+pub fn read_ext4_feature_flags(file: &File) -> io::Result<(u32, u32)> {
     let mut superblock = [0; 1024];
     file.read_exact_at(&mut superblock, 1024)?;
     require_clean_ext4_superblock(&superblock)?;
-    let mut ro_compat = [0; 4];
-    ro_compat.copy_from_slice(&superblock[0x64..0x68]);
-    Ok(u32::from_le_bytes(ro_compat))
+    let feature_word = |start: usize| {
+        let mut word = [0; 4];
+        word.copy_from_slice(&superblock[start..start + 4]);
+        u32::from_le_bytes(word)
+    };
+    Ok((feature_word(0x60), feature_word(0x64)))
 }
 
 pub(crate) fn require_clean_ext4_superblock(superblock: &[u8; 1024]) -> io::Result<()> {

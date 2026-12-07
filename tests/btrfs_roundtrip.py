@@ -544,6 +544,8 @@ def btrfs_large_xattrs(root, binary):
         for name, value in attrs.items():
             os.setxattr(path, name, value)
         os.link(path, source / "alias")
+        run("setfacl", "-m", "u:12345:r--", path)
+        run("chattr", "+i", path)
         (source / "medium").touch()
         for name, value in medium.items():
             os.setxattr(source / "medium", name, value)
@@ -562,7 +564,16 @@ def btrfs_large_xattrs(root, binary):
         assert (dest / "payload").stat().st_ino == (dest / "alias").stat().st_ino
         assert {key: os.getxattr(dest / "alias", key) for key in attrs} == attrs
         assert {key: os.getxattr(dest / "medium", key) for key in medium} == medium
-    print("Verified large and aggregate Btrfs xattrs through ext4 staging", flush=True)
+    convert(binary, image, "btrfs")
+    with mount(root / "large-xattrs-btrfs", image, "btrfs") as dest:
+        path = dest / "payload"
+        assert path.read_bytes() == b"payload with attributes"
+        assert path.stat().st_ino == (dest / "alias").stat().st_ino
+        assert {key: os.getxattr(path, key) for key in attrs} == attrs
+        assert {key: os.getxattr(dest / "medium", key) for key in medium} == medium
+        assert b"user:12345:r--" in run("getfacl", "-n", path)
+        assert b"i" in run("lsattr", "-d", path).split()[0]
+    print("Verified large and aggregate xattrs through an ext4 and Btrfs round trip", flush=True)
 
 
 def preserve_preallocation(root, binary, source_kind, destination_kind):
