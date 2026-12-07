@@ -1,0 +1,36 @@
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use super::InodeTime;
+
+pub fn write_time(
+    command: &mut impl Write,
+    inode: u32,
+    field: &str,
+    time: InodeTime,
+) -> io::Result<()> {
+    // debugfs accepts unsigned seconds with @. Write the low word and then
+    // replace its automatically generated epoch with the source epoch and nanos.
+    let low = time.seconds as i32;
+    let epoch = (time.seconds - i64::from(low)) >> 32;
+    let extra = time.nanos << 2 | epoch as u32;
+    writeln!(command, "set_inode_field <{inode}> {field} @{}", low as u32)?;
+    writeln!(command, "set_inode_field <{inode}> {field}_extra {extra}")
+}
+
+pub fn apply_script(image_path: &Path, script: &Path) -> io::Result<Output> {
+    let output = Command::new("debugfs")
+        .args(["-w", "-f"])
+        .arg(script)
+        .arg(image_path)
+        .stdout(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "debugfs timestamp update failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(output)
+}

@@ -4,8 +4,10 @@
 import argparse
 from contextlib import contextmanager
 import os
+import re
 import subprocess
 import struct
+import time
 from pathlib import Path
 import tempfile
 
@@ -26,6 +28,11 @@ def mount(root, image, fs, writable=False):
         yield root
     finally:
         run("umount", root)
+        # Loop autoclear may finish shortly after umount returns.
+        deadline = time.monotonic() + 2
+        while run("losetup", "-j", image).strip():
+            assert time.monotonic() < deadline, f"loop device still attached to {image}"
+            time.sleep(0.01)
 
 
 def convert(bin, source, kind, *options):
@@ -110,7 +117,12 @@ def ext4_round_trip(root, binary, count):
 def ntfs_cases(root, binary):
     image = root / "windows.img"
     make_ntfs(image, root / "ntfs-prepare", {"lost+found": b"ordinary file", "Case": b"upper", "case": b"lower", "a:b": b"colon"})
-    convert(binary, image, "btrfs")
+    before = checksum(image)
+    for flags in ((), ("--commit",)):
+        expect_error(binary, image, "--to", "btrfs", *flags, message=b"assigns new creation timestamps")
+    assert checksum(image) == before
+    run(binary, image, "--to", "btrfs", "--allow-lossy-metadata")
+    convert(binary, image, "btrfs", "--allow-lossy-metadata")
     with mount(root / "windows-to-btrfs", image, "btrfs") as dest:
         for name, expected in (("lost+found", b"ordinary file"), ("Case", b"upper"), ("case", b"lower"), ("a:b", b"colon")):
             assert (dest / name).read_bytes() == expected
@@ -118,7 +130,8 @@ def ntfs_cases(root, binary):
     streams = root / "streams.img"
     make_ntfs(streams, root / "streams-prepare", {"normal": b"data", "normal:extra": b"stream"}, streams=True)
     before = checksum(streams)
-    expect_error(binary, streams, "--to", "btrfs", "--commit", message=b"alternate NTFS data streams")
+    for flags in ((), ("--commit",)):
+        expect_error(binary, streams, "--to", "btrfs", *flags, message=b"alternate NTFS data streams")
     assert checksum(streams) == before
 
     custom = root / "native-ea.img"
@@ -150,7 +163,7 @@ def ntfs_cases(root, binary):
         regular.chmod(0o750)
     finally:
         run("fusermount3", "-u", owner_mount)
-    convert(binary, mapped, "btrfs", "--user-mapping", mapping)
+    convert(binary, mapped, "btrfs", "--allow-lossy-metadata", "--user-mapping", mapping)
     with mount(root / "owner-dest", mapped, "btrfs") as dest:
         stat = (dest / "payload").stat()
         assert (stat.st_uid, stat.st_gid, stat.st_mode & 0o777) == (12345, 12345, 0o750)
@@ -204,6 +217,73 @@ def preserve_protection_and_empty_directory(root, binary):
         assert (dest / "lost+found").is_dir()
         assert not list((dest / "lost+found").iterdir())
     print("Verified inode protection and intentional empty lost+found preservation", flush=True)
+
+
+def metadata_behavior(root, binary):
+    ext4 = root / "casefold.img"
+    sparse_image(ext4, 256)
+    run("mkfs.ext4", "-q", "-b", "4096", "-O", "casefold", ext4)
+    with mount(root / "casefold-source", ext4, "ext4", writable=True) as src:
+        folder = src / "folded"
+        folder.mkdir()
+        run("chattr", "+F", folder)
+        (folder / "Example").write_bytes(b"lookup")
+        assert (folder / "example").read_bytes() == b"lookup"
+    before = checksum(ext4)
+    for flags in ((), ("--commit", "--allow-lossy-metadata")):
+        expect_error(binary, ext4, "--to", "btrfs", *flags, message=b"casefolded ext4 directory")
+    assert checksum(ext4) == before
+
+    btrfs = root / "flags-and-times.img"
+    sparse_image(btrfs, 256)
+    run("mkfs.btrfs", "-q", "-K", btrfs)
+    names = [".", "sync", "nocow", "alias", "link", "subdir"]
+    with mount(root / "flags-source", btrfs, "btrfs", writable=True) as src:
+        (src / "sync").write_bytes(b"sync")
+        (src / "nocow").touch()
+        run("chattr", "+C", src / "nocow")
+        (src / "nocow").write_bytes(b"nocow")
+        run("chattr", "+S", src / "sync")
+        os.link(src / "sync", src / "alias")
+        (src / "link").symlink_to("missing")
+        (src / "subdir").mkdir()
+        created = {name: run("stat", "-c", "%w", src / name) for name in names}
+
+    for kind in ("ext4", "ntfs"):
+        before = checksum(btrfs)
+        for flags in ((), ("--commit",)):
+            expect_error(binary, btrfs, "--to", kind, *flags, message=b"no-copy-on-write flag")
+        assert checksum(btrfs) == before
+    ntfs = root / "flags-ntfs.img"
+    run("cp", "--sparse=always", btrfs, ntfs)
+    with mount(root / "sync-only", ntfs, "btrfs", writable=True) as src:
+        (src / "nocow").unlink()
+    before = checksum(ntfs)
+    expect_error(binary, ntfs, "--to", "ntfs", "--commit", "--allow-skipped", message=b"inode protection flags")
+    assert checksum(ntfs) == before
+    convert(binary, ntfs, "ntfs", "--allow-skipped", "--allow-lossy-metadata")
+    assert run("ntfscat", ntfs, "/sync") == b"sync"
+    ntfs_restored = root / "flags-ntfs-restored.img"
+    run(binary.with_name("ntfs-to-ext4"), "--verify-data", ntfs, ntfs_restored)
+    with mount(root / "flags-ntfs-creation", ntfs_restored, "ext4") as dest:
+        expected_birth = re.sub(rb"(\.\d{7})\d{2}( )", rb"\g<1>00\2", created["sync"])
+        assert run("stat", "-c", "%w", dest / "sync") == expected_birth
+
+    convert(binary, btrfs, "ext4", "--allow-lossy-metadata")
+    with mount(root / "flags-dest", btrfs, "ext4") as dest:
+        assert b"S" in run("lsattr", dest / "sync").split()[0]
+        assert {name: run("stat", "-c", "%w", dest / name) for name in names} == created
+        assert (dest / "link").readlink() == Path("missing")
+        assert (dest / "sync").stat().st_ino == (dest / "alias").stat().st_ino
+    # Keep +S as the only source of metadata loss in this forward test.
+    with mount(root / "flags-cleanup", btrfs, "ext4", writable=True) as dest:
+        (dest / "link").unlink()
+    before = checksum(btrfs)
+    forward = binary.with_name("ext4-to-ntfs")
+    expect_error(forward, btrfs, "--commit", message=b"1 inodes have extended attributes or non-default")
+    assert checksum(btrfs) == before
+    run(forward, btrfs, "--commit", "--allow-lossy-metadata", "--verify-data")
+    print("Verified casefold refusal, inode flags, and exact creation times", flush=True)
 
 
 def preserve_preallocation(root, binary, source_kind, destination_kind):
@@ -309,7 +389,8 @@ def publication_failures(root, binary):
     image = root / "capacity.img"
     make_ntfs(image, root / "capacity-prepare", {"payload": os.urandom(40 * 1024**2)})
     before = checksum(image)
-    expect_error(binary, image, "--to", "btrfs", "--size-mib", "32", "--commit", message=b"rsync failed")
+    expect_error(binary, image, "--to", "btrfs", "--size-mib", "32", "--commit",
+                 "--allow-lossy-metadata", message=b"rsync failed")
     assert checksum(image) == before
     print("Verified publication sync failures and out-of-space rollback", flush=True)
 
@@ -364,6 +445,7 @@ def main():
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)
         preserve_protection_and_empty_directory(root, binary)
+        metadata_behavior(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
         publication_failures(root, binary)

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod birthtime;
 mod conversion;
 mod filesystem;
 mod mount;
@@ -92,9 +93,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<Option<Options>
     }
 
     let destination = destination.ok_or_else(|| invalid("missing --to destination"))?;
-    if (allow_skipped || allow_lossy_metadata) && destination != Filesystem::Ntfs {
+    if allow_skipped && destination != Filesystem::Ntfs {
         return Err(invalid(
-            "loss consent options apply only when converting to NTFS",
+            "--allow-skipped applies only when converting to NTFS",
         ));
     }
     Ok(Some(Options {

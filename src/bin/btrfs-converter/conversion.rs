@@ -46,10 +46,21 @@ pub fn run(options: Options) -> io::Result<()> {
 
     origin.check(&source.path)?;
     if !options.commit {
-        if origin == Filesystem::Btrfs {
-            let mut original = LoopMount::open(&source.path, origin, false)?;
-            ensure_no_subvolumes(original.path())?;
-            original.close()?;
+        match origin {
+            Filesystem::Ext4 => {
+                let mut original = LoopMount::open(&source.path, origin, false)?;
+                check_ext4_tree(original.path())?;
+                original.close()?;
+            }
+            Filesystem::Ntfs => {
+                let mut original = checked_ntfs_import(&source, &source.path, &options)?;
+                original.close()?;
+            }
+            Filesystem::Btrfs => {
+                let mut original = LoopMount::open(&source.path, origin, false)?;
+                check_btrfs_tree(original.path(), &options)?;
+                original.close()?;
+            }
         }
         source.verify_unchanged()?;
         println!("{origin} to {destination} preflight passed. Use --commit to convert the offline image.");
@@ -59,13 +70,7 @@ pub fn run(options: Options) -> io::Result<()> {
     let staged = StagedImage::new(source.path.clone(), ".btrfs-converter-")?;
     match origin {
         Filesystem::Ext4 => native_ext4_to_btrfs(&source, &staged, size, &label)?,
-        Filesystem::Ntfs => ntfs_to_btrfs(
-            &source,
-            &staged,
-            size,
-            &label,
-            options.user_mapping.as_deref(),
-        )?,
+        Filesystem::Ntfs => ntfs_to_btrfs(&source, &staged, size, &label, &options)?,
         Filesystem::Btrfs => btrfs_to_other(&source, &staged, size, &label, &options)?,
     }
     if Filesystem::detect(staged.path())? != destination {
@@ -128,14 +133,8 @@ fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
     )
 }
 
-fn native_ext4_to_btrfs(
-    source: &LockedSource,
-    staged: &StagedImage,
-    size: u64,
-    label: &str,
-) -> io::Result<()> {
-    let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
-    match original.path().join("ext2_saved").symlink_metadata() {
+fn check_ext4_tree(root: &Path) -> io::Result<()> {
+    match root.join("ext2_saved").symlink_metadata() {
         Ok(_) => {
             return Err(invalid(
                 "the source root already contains ext2_saved, reserved by btrfs-convert",
@@ -144,6 +143,17 @@ fn native_ext4_to_btrfs(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
+    super::protection::reject_casefold(root)
+}
+
+fn native_ext4_to_btrfs(
+    source: &LockedSource,
+    staged: &StagedImage,
+    size: u64,
+    label: &str,
+) -> io::Result<()> {
+    let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
+    check_ext4_tree(original.path())?;
     copy_image(&source.path, staged.path())?;
     staged.verify_named_file()?;
     if size > source.size() {
@@ -184,16 +194,31 @@ fn native_ext4_to_btrfs(
     original.close()
 }
 
+fn checked_ntfs_import(
+    source: &LockedSource,
+    probe_path: &Path,
+    options: &Options,
+) -> io::Result<ReadOnlyMount> {
+    check_ntfs_shutdown(source, probe_path)?;
+    let original = ReadOnlyMount::open(&source.path, options.user_mapping.as_deref())?;
+    check_tree(original.path(), TreeDestination::Btrfs)?;
+    if !options.allow_lossy_metadata {
+        return Err(invalid(
+            "Btrfs import assigns new creation timestamps. Pass --allow-lossy-metadata to proceed",
+        ));
+    }
+    Ok(original)
+}
+
 fn ntfs_to_btrfs(
     source: &LockedSource,
     staged: &StagedImage,
     size: u64,
     label: &str,
-    user_mapping: Option<&Path>,
+    options: &Options,
 ) -> io::Result<()> {
-    check_ntfs_shutdown(source, staged.path())?;
-    let mut original = ReadOnlyMount::open(&source.path, user_mapping)?;
-    check_tree(original.path(), TreeDestination::Btrfs)?;
+    let mut original = checked_ntfs_import(source, staged.path(), options)?;
+    eprintln!("WARNING: Btrfs will assign new creation timestamps to imported NTFS entries");
     staged.file().set_len(size)?;
     let mut mkfs = Command::new("mkfs.btrfs");
     mkfs.args(["--quiet", "--nodiscard", "--data", "single"]);
@@ -212,6 +237,17 @@ fn ntfs_to_btrfs(
     original.close()
 }
 
+fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
+    ensure_no_subvolumes(source)?;
+    if !options.allow_lossy_metadata {
+        super::protection::reject_nocow(source)?;
+        if options.destination == Filesystem::Ntfs {
+            super::reservations::transfer(source, None)?;
+        }
+    }
+    Ok(())
+}
+
 fn btrfs_to_other(
     source: &LockedSource,
     staged: &StagedImage,
@@ -220,16 +256,13 @@ fn btrfs_to_other(
     options: &Options,
 ) -> io::Result<()> {
     let mut original = LoopMount::open(&source.path, Filesystem::Btrfs, false)?;
-    ensure_no_subvolumes(original.path())?;
+    check_btrfs_tree(original.path(), options)?;
     if options.destination == Filesystem::Ext4 {
         staged.file().set_len(size)?;
         populate_ext4(original.path(), staged.path(), size, label, true)?;
         return original.close();
     }
 
-    if !options.allow_lossy_metadata {
-        super::reservations::transfer(original.path(), None)?;
-    }
     let work = staged
         .path()
         .parent()
@@ -296,7 +329,9 @@ fn populate_ext4(
     }
     super::protection::preserve(source, converted.path())?;
     verify_tree(source, converted.path(), true)?;
-    converted.close()
+    let birthtimes = super::birthtime::collect(source, converted.path())?;
+    converted.close()?;
+    super::birthtime::apply(image, &birthtimes)
 }
 
 fn trailing_slash(path: &Path) -> OsString {

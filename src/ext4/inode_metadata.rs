@@ -83,8 +83,8 @@ pub(super) fn read_posix_metadata(raw: &[u8]) -> io::Result<PosixMetadata> {
         uid: u32::from(u16_le(raw, 0x02)) | (u32::from(u16_le(raw, 0x78)) << 16),
         gid: u32::from(u16_le(raw, 0x18)) | (u32::from(u16_le(raw, 0x7a)) << 16),
         xattrs: external || has_inline_xattr(raw, end)?,
-        // Immutable, append-only, no-dump and no-atime have no equivalent in this NTFS writer.
-        nonportable_flags: u32_le(raw, 0x20) & (0x10 | 0x20 | 0x40 | 0x80) != 0,
+        // Synchronous updates, immutable, append-only, no-dump and no-atime.
+        nonportable_flags: u32_le(raw, 0x20) & (0x08 | 0x10 | 0x20 | 0x40 | 0x80) != 0,
     })
 }
 

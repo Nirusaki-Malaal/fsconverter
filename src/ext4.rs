@@ -9,6 +9,7 @@ use crate::bitmap::BitSet;
 use crate::filesystem_checks::require_clean_ext4_superblock;
 
 mod inode_metadata;
+pub mod timestamp_edit;
 use inode_metadata::{read_posix_metadata, read_times, PosixMetadata};
 pub use inode_metadata::{InodeTime, InodeTimes};
 

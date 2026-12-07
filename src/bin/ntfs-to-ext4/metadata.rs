@@ -3,8 +3,8 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
+use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, write_time};
 use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
 
 const EXT4_ROOT: u32 = 2;
@@ -42,21 +42,6 @@ fn read_source_times(path: &Path) -> io::Result<InodeTimes> {
         accessed: accessed?,
         changed: changed?,
     })
-}
-
-fn write_time(
-    command: &mut impl Write,
-    inode: u32,
-    field: &str,
-    time: InodeTime,
-) -> io::Result<()> {
-    // debugfs accepts unsigned seconds with @. Write the low word and then
-    // replace its automatically generated epoch with the source epoch and nanos.
-    let low = time.seconds as i32;
-    let epoch = (time.seconds - i64::from(low)) >> 32;
-    let extra = time.nanos << 2 | epoch as u32;
-    writeln!(command, "set_inode_field <{inode}> {field} @{}", low as u32)?;
-    writeln!(command, "set_inode_field <{inode}> {field}_extra {extra}")
 }
 
 fn record_timestamps(
@@ -183,18 +168,7 @@ pub fn copy_and_verify(
         return Ok(());
     }
 
-    let output = Command::new("debugfs")
-        .args(["-w", "-f"])
-        .arg(script.path())
-        .arg(image_path)
-        .stdout(Stdio::null())
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "debugfs timestamp update failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
+    let output = apply_script(image_path, script.path())?;
     for (inode, desired) in new_times {
         if reader.inode_times(inode)? != desired {
             return Err(io::Error::other(format!(
