@@ -11,15 +11,15 @@ from stress import checksum, expect_error, run, sparse_image
 
 
 @contextmanager
-def partition(root, sector_size):
+def partition(root, sector_size, partition_mib=128):
     image = root / "disk.img"
-    sparse_image(image, 144)
+    sparse_image(image, partition_mib + 16)
     loop = Path(run(
         "losetup", "--find", "--show", "--partscan", "--sector-size", str(sector_size), image,
     ).decode().strip())
     try:
         start = 1024 * 1024 // sector_size
-        length = 128 * 1024**2 // sector_size
+        length = partition_mib * 1024**2 // sector_size
         run("sfdisk", loop, input=f"label: gpt\nstart={start}, size={length}, type=linux\n".encode())
         device = Path(f"{loop}p1")
         deadline = time.monotonic() + 10
