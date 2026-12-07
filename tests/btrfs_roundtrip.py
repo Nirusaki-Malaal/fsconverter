@@ -234,6 +234,26 @@ def metadata_behavior(root, binary):
         expect_error(binary, ext4, "--to", "btrfs", *flags, message=b"casefolded ext4 directory")
     assert checksum(ext4) == before
 
+    journaled = root / "journal-data.img"
+    sparse_image(journaled, 256)
+    run("mkfs.ext4", "-q", "-b", "4096", journaled)
+    with mount(root / "journal-data-source", journaled, "ext4", writable=True) as src:
+        (src / "payload").write_bytes(b"journaled")
+        run("chattr", "+j", src / "payload")
+    before = checksum(journaled)
+    for flags in ((), ("--commit",)):
+        expect_error(binary, journaled, "--to", "btrfs", *flags, message=b"journal-data flag")
+    forward = binary.with_name("ext4-to-ntfs")
+    expect_error(forward, journaled, "--commit", message=b"inode protection flags")
+    assert checksum(journaled) == before
+    journal_ntfs = root / "journal-data-ntfs.img"
+    run("cp", "--sparse=always", journaled, journal_ntfs)
+    run(forward, journal_ntfs, "--commit", "--allow-lossy-metadata", "--verify-data")
+    assert run("ntfscat", journal_ntfs, "/payload") == b"journaled"
+    convert(binary, journaled, "btrfs", "--allow-lossy-metadata")
+    with mount(root / "journal-data-dest", journaled, "btrfs") as dest:
+        assert (dest / "payload").read_bytes() == b"journaled"
+
     btrfs = root / "flags-and-times.img"
     sparse_image(btrfs, 256)
     run("mkfs.btrfs", "-q", "-K", btrfs)
@@ -247,7 +267,12 @@ def metadata_behavior(root, binary):
         os.link(src / "sync", src / "alias")
         (src / "link").symlink_to("missing")
         (src / "subdir").mkdir()
+        os.utime(src / "sync", ns=(1_700_000_000_123_456_789, 1_700_000_000_987_654_321))
+        os.utime(src / "link", ns=(1_700_000_000_987_654_321, 1_700_000_000_123_456_789),
+                 follow_symlinks=False)
+    with mount(root / "flags-source-check", btrfs, "btrfs") as src:
         created = {name: run("stat", "-c", "%w", src / name) for name in names}
+        all_times = {name: run("stat", "-c", "%w %x %y %z", src / name) for name in names}
 
     for kind in ("ext4", "ntfs"):
         before = checksum(btrfs)
@@ -272,7 +297,7 @@ def metadata_behavior(root, binary):
     convert(binary, btrfs, "ext4", "--allow-lossy-metadata")
     with mount(root / "flags-dest", btrfs, "ext4") as dest:
         assert b"S" in run("lsattr", dest / "sync").split()[0]
-        assert {name: run("stat", "-c", "%w", dest / name) for name in names} == created
+        assert {name: run("stat", "-c", "%w %x %y %z", dest / name) for name in names} == all_times
         assert (dest / "link").readlink() == Path("missing")
         assert (dest / "sync").stat().st_ino == (dest / "alias").stat().st_ino
     # Keep +S as the only source of metadata loss in this forward test.

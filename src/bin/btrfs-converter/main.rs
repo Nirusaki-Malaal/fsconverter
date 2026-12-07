@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-mod birthtime;
 mod conversion;
 mod filesystem;
 mod mount;
 mod protection;
 mod reservations;
+mod timestamps;
 
 use std::env;
 use std::ffi::OsString;

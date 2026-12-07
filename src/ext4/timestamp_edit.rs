@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-use super::InodeTime;
+use super::{InodeTime, InodeTimes};
 
 pub fn write_time(
     command: &mut impl Write,
@@ -33,4 +33,23 @@ pub fn apply_script(image_path: &Path, script: &Path) -> io::Result<Output> {
         )));
     }
     Ok(output)
+}
+
+pub fn record_timestamps(
+    script: &mut impl Write,
+    inode: u32,
+    old: InodeTimes,
+    new: InodeTimes,
+) -> io::Result<()> {
+    for (field, existing, desired) in [
+        ("crtime", old.created, new.created),
+        ("mtime", old.modified, new.modified),
+        ("atime", old.accessed, new.accessed),
+        ("ctime", old.changed, new.changed),
+    ] {
+        if existing != desired {
+            write_time(script, inode, field, desired)?;
+        }
+    }
+    Ok(())
 }

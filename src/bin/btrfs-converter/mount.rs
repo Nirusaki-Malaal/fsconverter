@@ -1,6 +1,8 @@
-use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
+use std::{fs, io, thread};
 
 use ext4_to_ntfs::image_io::run_tool;
 
@@ -9,6 +11,7 @@ use super::filesystem::{capture, Filesystem};
 pub struct LoopMount {
     directory: tempfile::TempDir,
     device: PathBuf,
+    image: PathBuf,
     mounted: bool,
     attached: bool,
 }
@@ -41,6 +44,7 @@ impl LoopMount {
         let mut mount = Self {
             directory,
             device,
+            image: path.to_owned(),
             mounted: false,
             attached: true,
         };
@@ -110,7 +114,37 @@ impl LoopMount {
             run_tool(Command::new("losetup").arg("-d").arg(&self.device))?;
             self.attached = false;
         }
-        Ok(())
+        self.wait_for_detach()
+    }
+
+    fn wait_for_detach(&self) -> io::Result<()> {
+        let device_name = self
+            .device
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing loop device name"))?;
+        let backing = Path::new("/sys/block")
+            .join(device_name)
+            .join("loop/backing_file");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match fs::read(&backing) {
+                Ok(bytes) => {
+                    let path = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+                    if path != self.image.as_os_str().as_bytes() {
+                        return Ok(());
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("loop detach did not finish for {}", self.image.display()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

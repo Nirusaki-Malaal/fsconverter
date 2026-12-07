@@ -46,6 +46,29 @@ pub fn check_ext4(path: &Path) -> io::Result<()> {
     run_tool(Command::new("e2fsck").args(["-f", "-n"]).arg(path))
 }
 
+pub fn read_label(path: &Path) -> io::Result<String> {
+    let output = Command::new("blkid")
+        .args(["-p", "-s", "LABEL", "-o", "value"])
+        .arg(path)
+        .output()?;
+    if !output.status.success() && output.status.code() != Some(2) {
+        return Err(io::Error::other(format!(
+            "could not read source label: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let mut label = String::from_utf8(output.stdout).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "volume label is not UTF-8; supply --label",
+        )
+    })?;
+    if label.ends_with('\n') {
+        label.pop();
+    }
+    Ok(label)
+}
+
 pub fn check_ntfs(path: &Path) -> io::Result<()> {
     // ntfsfix checks essential structures but can succeed with the dirty flag set.
     let info = Command::new("ntfsinfo")

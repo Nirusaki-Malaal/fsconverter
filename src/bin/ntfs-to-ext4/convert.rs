@@ -1,7 +1,7 @@
 use std::io;
 use std::process::Command;
 
-use ext4_to_ntfs::filesystem_checks::{check_ext4, check_ntfs, check_ntfs_shutdown};
+use ext4_to_ntfs::filesystem_checks::{check_ext4, check_ntfs, check_ntfs_shutdown, read_label};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
@@ -33,6 +33,15 @@ pub fn convert(options: Options) -> io::Result<()> {
         .checked_mul(MIB)
         .ok_or_else(|| input_error("destination image size exceeds the supported range"))?;
     check_ntfs(&source.path)?;
+    let label = match options.label {
+        Some(label) => label,
+        None => read_label(&source.path)?,
+    };
+    if label.len() > 16 || label.chars().any(char::is_control) {
+        return Err(input_error(
+            "volume label cannot be represented as an ext4 label. Supply --label",
+        ));
+    }
     let image = StagedImage::new(destination.clone(), ".ntfs-to-ext4-")?;
     check_ntfs_shutdown(&source, image.path())?;
     let mut source_mount = ReadOnlyMount::open(&source.path, options.user_mapping.as_deref())?;
@@ -58,8 +67,8 @@ pub fn convert(options: Options) -> io::Result<()> {
     .arg(inode_count.to_string())
     .arg("-d")
     .arg(source_mount.path());
-    if let Some(label) = options.label {
-        mkfs.arg("-L").arg(label);
+    if !label.is_empty() {
+        mkfs.arg("-L").arg(&label);
     }
     run_tool(mkfs.arg(image.path()))?;
     metadata::copy_and_verify(
@@ -71,6 +80,12 @@ pub fn convert(options: Options) -> io::Result<()> {
     source_mount.close()?;
 
     check_ext4(image.path())?;
+    if read_label(image.path())? != label {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged ext4 volume label differs from the requested label",
+        ));
+    }
     image.publish(&source, false)?;
     println!("Created {} ({size_mib} MiB)", destination.display());
     Ok(())

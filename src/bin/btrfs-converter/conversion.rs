@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use ext4_to_ntfs::filesystem_checks::check_ntfs_shutdown;
+use ext4_to_ntfs::filesystem_checks::{check_ntfs_shutdown, read_label};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
 use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
@@ -49,7 +49,7 @@ pub fn run(options: Options) -> io::Result<()> {
         match origin {
             Filesystem::Ext4 => {
                 let mut original = LoopMount::open(&source.path, origin, false)?;
-                check_ext4_tree(original.path())?;
+                check_ext4_tree(original.path(), options.allow_lossy_metadata)?;
                 original.close()?;
             }
             Filesystem::Ntfs => {
@@ -69,7 +69,9 @@ pub fn run(options: Options) -> io::Result<()> {
 
     let staged = StagedImage::new(source.path.clone(), ".btrfs-converter-")?;
     match origin {
-        Filesystem::Ext4 => native_ext4_to_btrfs(&source, &staged, size, &label)?,
+        Filesystem::Ext4 => {
+            native_ext4_to_btrfs(&source, &staged, size, &label, options.allow_lossy_metadata)?
+        }
         Filesystem::Ntfs => ntfs_to_btrfs(&source, &staged, size, &label, &options)?,
         Filesystem::Btrfs => btrfs_to_other(&source, &staged, size, &label, &options)?,
     }
@@ -105,25 +107,6 @@ pub fn run(options: Options) -> io::Result<()> {
     Ok(())
 }
 
-fn read_label(path: &Path) -> io::Result<String> {
-    let output = Command::new("blkid")
-        .args(["-p", "-s", "LABEL", "-o", "value"])
-        .arg(path)
-        .output()?;
-    if !output.status.success() && output.status.code() != Some(2) {
-        return Err(io::Error::other(format!(
-            "could not read source label: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    let mut label = String::from_utf8(output.stdout)
-        .map_err(|_| invalid("source label is not UTF-8; supply --label"))?;
-    if label.ends_with('\n') {
-        label.pop();
-    }
-    Ok(label)
-}
-
 fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
     run_tool(
         Command::new("cp")
@@ -133,7 +116,7 @@ fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
     )
 }
 
-fn check_ext4_tree(root: &Path) -> io::Result<()> {
+fn check_ext4_tree(root: &Path, allow_loss: bool) -> io::Result<()> {
     match root.join("ext2_saved").symlink_metadata() {
         Ok(_) => {
             return Err(invalid(
@@ -143,7 +126,7 @@ fn check_ext4_tree(root: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    super::protection::reject_casefold(root)
+    super::protection::check_ext4_flags(root, allow_loss)
 }
 
 fn native_ext4_to_btrfs(
@@ -151,9 +134,10 @@ fn native_ext4_to_btrfs(
     staged: &StagedImage,
     size: u64,
     label: &str,
+    allow_loss: bool,
 ) -> io::Result<()> {
     let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
-    check_ext4_tree(original.path())?;
+    check_ext4_tree(original.path(), allow_loss)?;
     copy_image(&source.path, staged.path())?;
     staged.verify_named_file()?;
     if size > source.size() {
@@ -329,9 +313,9 @@ fn populate_ext4(
     }
     super::protection::preserve(source, converted.path())?;
     verify_tree(source, converted.path(), true)?;
-    let birthtimes = super::birthtime::collect(source, converted.path())?;
+    let times = super::timestamps::collect(source, converted.path())?;
     converted.close()?;
-    super::birthtime::apply(image, &birthtimes)
+    super::timestamps::apply(image, &times)
 }
 
 fn trailing_slash(path: &Path) -> OsString {

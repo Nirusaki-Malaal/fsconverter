@@ -17,7 +17,6 @@ const CASEFOLD: IFlags = IFlags::from_bits_retain(0x4000_0000);
 
 fn visit_flags(
     source: &Path,
-    directories_only: bool,
     mut visit: impl FnMut(&Path, IFlags) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut pending = vec![source.to_path_buf()];
@@ -27,7 +26,7 @@ fn visit_flags(
             for entry in fs::read_dir(&path)? {
                 pending.push(entry?.path());
             }
-        } else if directories_only || !kind.is_file() {
+        } else if !kind.is_file() {
             continue;
         }
         let input = open(&path, OPEN_FLAGS, Mode::empty())?;
@@ -37,20 +36,35 @@ fn visit_flags(
     Ok(())
 }
 
-pub fn reject_casefold(source: &Path) -> io::Result<()> {
-    visit_flags(source, true, |path, flags| {
+pub fn check_ext4_flags(source: &Path, allow_loss: bool) -> io::Result<()> {
+    let mut journaling = None;
+    visit_flags(source, |path, flags| {
         if flags.contains(CASEFOLD) {
             return Err(super::invalid(format!(
                 "casefolded ext4 directory cannot retain case-insensitive lookup on Btrfs: {:?}",
                 path
             )));
         }
+        if flags.contains(IFlags::JOURNALING) && journaling.is_none() {
+            journaling = Some(path.to_owned());
+        }
         Ok(())
-    })
+    })?;
+    if let Some(path) = journaling {
+        let message =
+            format!("ext4 journal-data flag (+j) on {path:?} cannot be preserved on Btrfs");
+        if !allow_loss {
+            return Err(super::invalid(format!(
+                "{message}. Pass --allow-lossy-metadata to proceed"
+            )));
+        }
+        eprintln!("WARNING: {message}");
+    }
+    Ok(())
 }
 
 pub fn reject_nocow(source: &Path) -> io::Result<()> {
-    visit_flags(source, false, |path, flags| {
+    visit_flags(source, |path, flags| {
         if flags.contains(IFlags::NOCOW) {
             return Err(super::invalid(format!(
                 "Btrfs no-copy-on-write flag (+C) on {:?} cannot be preserved. Pass --allow-lossy-metadata to proceed",
@@ -62,7 +76,7 @@ pub fn reject_nocow(source: &Path) -> io::Result<()> {
 }
 
 pub fn preserve(source: &Path, destination: &Path) -> io::Result<()> {
-    visit_flags(source, false, |relative, flags| {
+    visit_flags(source, |relative, flags| {
         let desired = flags & PRESERVED;
         if desired.is_empty() {
             return Ok(());

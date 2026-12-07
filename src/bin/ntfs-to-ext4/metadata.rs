@@ -4,7 +4,7 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
-use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, write_time};
+use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, record_timestamps};
 use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
 
 const EXT4_ROOT: u32 = 2;
@@ -42,25 +42,6 @@ fn read_source_times(path: &Path) -> io::Result<InodeTimes> {
         accessed: accessed?,
         changed: changed?,
     })
-}
-
-fn record_timestamps(
-    script: &mut impl Write,
-    inode: u32,
-    old: InodeTimes,
-    new: InodeTimes,
-) -> io::Result<()> {
-    for (field, existing, desired) in [
-        ("crtime", old.created, new.created),
-        ("mtime", old.modified, new.modified),
-        ("atime", old.accessed, new.accessed),
-        ("ctime", old.changed, new.changed),
-    ] {
-        if existing != desired {
-            write_time(script, inode, field, desired)?;
-        }
-    }
-    Ok(())
 }
 
 fn read_directory_matches(

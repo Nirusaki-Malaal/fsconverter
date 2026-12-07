@@ -152,6 +152,24 @@ def mapped_permissions(root, reverse):
     print("Explicit Windows SID mapping preserved Linux ownership and mode", flush=True)
 
 
+def reverse_volume_labels(root, reverse):
+    source = root / "labeled-ntfs.img"
+    make_ntfs(source, root / "label-fixture", {"payload": b"label test"})
+    run("ntfslabel", source, "Résumé")
+    target = root / "inherited-label.img"
+    run(reverse, source, target)
+    assert run("e2label", target).strip() == "Résumé".encode()
+
+    run("ntfslabel", source, "long label over sixteen bytes")
+    before = checksum(source)
+    target = root / "explicit-label.img"
+    expect_error(reverse, source, target, message=b"Supply --label")
+    assert not target.exists() and checksum(source) == before
+    run(reverse, "--label", "short label", source, target)
+    assert run("e2label", target).strip() == b"short label"
+    print("Verified NTFS volume label inheritance and explicit override", flush=True)
+
+
 def reparse_data(tag, body):
     return struct.pack("<IHH", tag, len(body), 0) + body
 
@@ -246,6 +264,7 @@ def main():
         timestamp_and_path(root, forward)
         posix_metadata_guard(root, forward)
         mapped_permissions(root, reverse)
+        reverse_volume_labels(root, reverse)
         hibernation_and_reparse(root, reverse)
         sync_failures(root, forward, reverse, ext4, ntfs)
         reject_attached_images(reverse, ntfs, root)
