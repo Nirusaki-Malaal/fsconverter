@@ -172,6 +172,7 @@ fn native_ext4_to_btrfs(
             .arg(converted.path())
             .arg(label),
     )?;
+    super::reservations::transfer(original.path(), Some(converted.path()))?;
     let original_root = original.path().metadata()?;
     File::open(converted.path())?.set_times(
         FileTimes::new()

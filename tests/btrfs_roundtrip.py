@@ -206,12 +206,16 @@ def preserve_protection_and_empty_directory(root, binary):
     print("Verified inode protection and intentional empty lost+found preservation", flush=True)
 
 
-def preserve_preallocation(root, binary):
+def preserve_preallocation(root, binary, source_kind, destination_kind):
+    root.mkdir()
     mib = 1024**2
     image = root / "preallocation.img"
     sparse_image(image, 256)
-    run("mkfs.btrfs", "-q", "-K", image)
-    with mount(root / "preallocation-source", image, "btrfs", writable=True) as src:
+    if source_kind == "ext4":
+        run("mkfs.ext4", "-q", "-b", "4096", image)
+    else:
+        run("mkfs.btrfs", "-q", "-K", image)
+    with mount(root / "preallocation-source", image, source_kind, writable=True) as src:
         mixed = src / "mixed"
         mixed.write_bytes(b"head")
         run("fallocate", "-o", "8M", "-l", "4M", mixed)
@@ -226,13 +230,22 @@ def preserve_preallocation(root, binary):
     for_ntfs = root / "preallocation-to-ntfs.img"
     run("cp", "--sparse=always", image, for_ntfs)
     before = checksum(for_ntfs)
-    expect_error(binary, for_ntfs, "--to", "ntfs", "--commit", message=b"has preallocated ranges")
-    assert checksum(for_ntfs) == before
-    convert(binary, for_ntfs, "ntfs", "--allow-lossy-metadata")
+    if source_kind == "ext4":
+        forward = binary.with_name("ext4-to-ntfs")
+        expect_error(forward, for_ntfs, "--commit", message=b"2 files have preallocated ranges")
+        assert checksum(for_ntfs) == before
+        run(forward, for_ntfs, "--commit", "--verify-data", "--allow-lossy-metadata")
+        with mount(root / "preallocation-protect", image, source_kind, writable=True) as src:
+            run("chattr", "+iAd", src / "mixed")
+            run("chattr", "+a", src / "empty")
+    else:
+        expect_error(binary, for_ntfs, "--to", "ntfs", "--commit", message=b"has preallocated ranges")
+        assert checksum(for_ntfs) == before
+        convert(binary, for_ntfs, "ntfs", "--allow-lossy-metadata")
     assert run("ntfscat", for_ntfs, "/mixed") == b"head" + bytes(12 * mib - 4)
 
-    convert(binary, image, "ext4")
-    with mount(root / "preallocation-destination", image, "ext4") as dest:
+    convert(binary, image, destination_kind)
+    with mount(root / "preallocation-destination", image, destination_kind) as dest:
         mixed = dest / "mixed"
         actual = mixed.stat()
         assert actual.st_size == 12 * mib
@@ -255,7 +268,10 @@ def preserve_preallocation(root, binary):
             (0, 4096), (8 * mib, 12 * mib), (16 * mib, 18 * mib)
         ]
         assert list(logical_ranges(empty)) == [(4 * mib, 5 * mib)]
-    print("Verified sparse holes, reservations past EOF, hard links, timestamps, and NTFS loss consent", flush=True)
+        if source_kind == "ext4":
+            assert set(b"iAd") <= set(run("lsattr", "-d", mixed).split()[0])
+            assert b"a" in run("lsattr", "-d", empty).split()[0]
+    print(f"Verified {source_kind} to {destination_kind} preallocation and {source_kind} to NTFS loss consent", flush=True)
 
 
 def publication_failures(root, binary):
@@ -348,7 +364,8 @@ def main():
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)
         preserve_protection_and_empty_directory(root, binary)
-        preserve_preallocation(root, binary)
+        preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
+        preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
         publication_failures(root, binary)
         races(root / "race", binary, args.workers, False)
         races(root / "interrupted", binary, args.workers, True)

@@ -40,7 +40,7 @@ fn usage() {
            --commit         Validate a staged copy and replace an offline regular image file\n\
            --verify-data    Compare file contents before replacing the original image\n\
            --allow-skipped  Permit committing when symlinks or special files would be omitted\n\
-           --allow-lossy-metadata  Permit discarding extended attributes and non-default POSIX metadata\n\
+           --allow-lossy-metadata  Permit discarding preallocation, extended attributes, and non-default POSIX metadata\n\
                             (Without --commit, the source is opened read-only.)\n"
     );
 }
@@ -240,11 +240,21 @@ fn convert_image(
             ));
         }
     }
+    let mut losses = Vec::new();
     if scan.metadata_loss > 0 {
-        let message = format!(
+        losses.push(format!(
             "{} inodes have extended attributes or non-default POSIX ownership, modes, or inode protection flags",
             scan.metadata_loss
-        );
+        ));
+    }
+    if scan.preallocated_files > 0 {
+        losses.push(format!(
+            "{} files have preallocated ranges",
+            scan.preallocated_files
+        ));
+    }
+    if !losses.is_empty() {
+        let message = losses.join(". ");
         if matches!(
             mode,
             ConversionMode::Commit {

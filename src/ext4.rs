@@ -110,6 +110,7 @@ pub struct Ext4ScanResult {
     pub backup_superblocks: Vec<u64>,
     pub skipped_special: usize,
     pub metadata_loss: usize,
+    pub preallocated_files: usize,
 }
 
 #[inline]
@@ -649,12 +650,13 @@ impl<'a> Ext4Reader<'a> {
         Ok(())
     }
 
-    /// Build a complete, gap-filled, coalesced list of `ExtentRun` covering `0..num_clusters`.
-    fn get_inode_extents(&self, raw_inode: &[u8], file_size: u64) -> io::Result<Vec<ExtentRun>> {
+    /// Return the data runs up to EOF and whether any unwritten extents exist.
+    fn get_inode_extents(
+        &self,
+        raw_inode: &[u8],
+        file_size: u64,
+    ) -> io::Result<(Vec<ExtentRun>, bool)> {
         let num_clusters = file_size.div_ceil(BLOCK_SIZE);
-        if num_clusters == 0 {
-            return Ok(Vec::new());
-        }
         let flags = u32_le(raw_inode, 0x20);
         let i_block = &raw_inode[0x28..0x64];
 
@@ -703,6 +705,9 @@ impl<'a> Ext4Reader<'a> {
             }
         }
 
+        // Explicit holes in this map are unwritten extents. Sparse gaps are
+        // added below, after recording reservations, including those past EOF.
+        let has_preallocation = raw_extents.iter().any(|(_, phys, _)| phys.is_none());
         raw_extents.sort_by_key(|e| e.0);
 
         // Fill sparse holes & coalesce contiguous physical runs
@@ -752,7 +757,7 @@ impl<'a> Ext4Reader<'a> {
         if vcn < num_clusters {
             push_run(&mut runs, None, num_clusters - vcn);
         }
-        Ok(runs)
+        Ok((runs, has_preallocation))
     }
 
     fn read_inode_bytes(&self, raw_inode: &[u8], file_size: u64) -> io::Result<Vec<u8>> {
@@ -770,7 +775,11 @@ impl<'a> Ext4Reader<'a> {
             data.truncate(file_size as usize);
             return Ok(data);
         }
-        let runs = self.get_inode_extents(raw_inode, file_size)?;
+        let (runs, _) = self.get_inode_extents(raw_inode, file_size)?;
+        self.read_runs_bytes(runs, file_size)
+    }
+
+    fn read_runs_bytes(&self, runs: Vec<ExtentRun>, file_size: u64) -> io::Result<Vec<u8>> {
         let mut out = vec![0u8; file_size as usize];
         let mut pos = 0usize;
         let mut blk = [0u8; 4096];
@@ -804,7 +813,7 @@ impl<'a> Ext4Reader<'a> {
             return Ok(entries);
         }
 
-        let runs = self.get_inode_extents(raw_inode, dir_size)?;
+        let (runs, _) = self.get_inode_extents(raw_inode, dir_size)?;
         let mut blk = [0u8; 4096];
 
         for run in runs {
@@ -883,7 +892,7 @@ impl<'a> Ext4Reader<'a> {
         }
 
         let mut remaining = size;
-        for run in self.get_inode_extents(&raw, size)? {
+        for run in self.get_inode_extents(&raw, size)?.0 {
             let mut offset = run.lcn.map(|block| block * BLOCK_SIZE);
             let mut left = remaining.min(run.len * BLOCK_SIZE);
             remaining -= left;
@@ -917,6 +926,7 @@ impl<'a> Ext4Reader<'a> {
         let mut visited: HashSet<u32> = HashSet::new();
         let mut stack: Vec<u32> = vec![EXT4_ROOT_INO];
         let mut skipped_special = 0usize;
+        let mut preallocated_files = 0usize;
 
         while let Some(ino) = stack.pop() {
             if !visited.insert(ino) {
@@ -955,24 +965,33 @@ impl<'a> Ext4Reader<'a> {
                     FsNodeKind::Dir { children }
                 }
                 S_IFREG => {
-                    if file_size <= 512 || has_inline_data(&raw) {
-                        let data = self.read_inode_bytes(&raw, file_size)?;
+                    if has_inline_data(&raw) {
                         FsNodeKind::File {
                             size: file_size,
-                            inline_data: Some(data),
+                            inline_data: Some(self.read_inode_bytes(&raw, file_size)?),
                             extents: Vec::new(),
                         }
                     } else {
-                        let extents = self.get_inode_extents(&raw, file_size)?;
-                        for run in &extents {
-                            if let Some(lcn) = run.lcn {
-                                data_map.set_range(lcn, run.len);
+                        let (extents, has_preallocation) =
+                            self.get_inode_extents(&raw, file_size)?;
+                        preallocated_files += usize::from(has_preallocation);
+                        if file_size <= 512 {
+                            FsNodeKind::File {
+                                size: file_size,
+                                inline_data: Some(self.read_runs_bytes(extents, file_size)?),
+                                extents: Vec::new(),
                             }
-                        }
-                        FsNodeKind::File {
-                            size: file_size,
-                            inline_data: None,
-                            extents,
+                        } else {
+                            for run in &extents {
+                                if let Some(lcn) = run.lcn {
+                                    data_map.set_range(lcn, run.len);
+                                }
+                            }
+                            FsNodeKind::File {
+                                size: file_size,
+                                inline_data: None,
+                                extents,
+                            }
                         }
                     }
                 }
@@ -1051,6 +1070,7 @@ impl<'a> Ext4Reader<'a> {
             backup_superblocks,
             skipped_special,
             metadata_loss,
+            preallocated_files,
         })
     }
 }

@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{self, Command};
 
-use rustix::fs::{fallocate, FallocateFlags};
+use rustix::fs::{fallocate, ioctl_getflags, ioctl_setflags, FallocateFlags, IFlags};
 
 use super::filesystem::capture;
 
@@ -115,12 +115,30 @@ fn allocation_covers(extents: &[Extent], range: &Range<u64>) -> bool {
 }
 
 fn restore(path: &Path, source_metadata: &Metadata, ranges: &[Range<u64>]) -> io::Result<()> {
-    let file = File::options().read(true).write(true).open(path)?;
+    let staged = File::open(path)?;
+    staged.sync_all()?;
+    let existing = mapped_extents(&staged)?;
+    let missing = ranges
+        .iter()
+        .filter(|range| !allocation_covers(&existing, range));
+    let mut missing = missing.peekable();
+    if missing.peek().is_none() {
+        return Ok(());
+    }
+
+    // Native conversion can already have copied flags that block fallocate.
+    let flags = ioctl_getflags(&staged)?;
+    let write_protection = IFlags::IMMUTABLE | IFlags::APPEND;
+    let restore_flags = flags.intersects(write_protection);
+    if restore_flags {
+        ioctl_setflags(&staged, flags - write_protection)?;
+    }
+    let file = File::options().write(true).open(path)?;
     let times = FileTimes::new()
         .set_accessed(source_metadata.accessed()?)
         .set_modified(source_metadata.modified()?);
 
-    for range in ranges {
+    for range in missing {
         fallocate(
             &file,
             FallocateFlags::KEEP_SIZE,
@@ -135,8 +153,17 @@ fn restore(path: &Path, source_metadata: &Metadata, ranges: &[Range<u64>]) -> io
         })?;
     }
     file.set_times(times)?;
-    file.sync_data()?;
-    let actual = mapped_extents(&file)?;
+    if restore_flags {
+        ioctl_setflags(&staged, flags)?;
+        if ioctl_getflags(&staged)? != flags {
+            return Err(io::Error::other(format!(
+                "could not restore inode flags on {}",
+                path.display()
+            )));
+        }
+    }
+    file.sync_all()?;
+    let actual = mapped_extents(&staged)?;
     if file.metadata()?.len() != source_metadata.len()
         || ranges
             .iter()
@@ -150,7 +177,7 @@ fn restore(path: &Path, source_metadata: &Metadata, ranges: &[Range<u64>]) -> io
     Ok(())
 }
 
-/// Copy unwritten reservations to ext4, or require consent before an NTFS
+/// Copy unwritten reservations to a Linux filesystem, or require consent before an NTFS
 /// conversion whose writer would represent them as holes.
 pub fn transfer(source: &Path, destination: Option<&Path>) -> io::Result<()> {
     let mut directories = vec![source.to_path_buf()];
