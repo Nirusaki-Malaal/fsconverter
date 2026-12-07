@@ -1,7 +1,11 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+
+use crate::dos_attributes;
 
 fn input_error(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
@@ -10,19 +14,7 @@ fn input_error(message: impl Into<String>) -> io::Error {
 fn check_ntfs_entry(path: &Path, display: &Path) -> io::Result<()> {
     // These flags describe Windows-specific data or behavior that mkfs.ext4 cannot copy.
     const UNSUPPORTED: u32 = 0x0400 | 0x1000 | 0x4000 | 0x0040_0000; // Reparse, offline, encrypted, recall on access.
-    let attr = xattr::get(path, "system.ntfs_attrib")?.ok_or_else(|| {
-        input_error(format!(
-            "missing NTFS file attributes: {}",
-            display.display()
-        ))
-    })?;
-    let raw: [u8; 4] = attr.try_into().map_err(|_| {
-        input_error(format!(
-            "invalid NTFS file attributes: {}",
-            display.display()
-        ))
-    })?;
-    if u32::from_le_bytes(raw) & UNSUPPORTED != 0 {
+    if dos_attributes::read_ntfs(path)? & UNSUPPORTED != 0 {
         return Err(input_error(format!(
             "unsupported NTFS reparse point, offline placeholder, or encrypted entry: {}",
             display.display()
@@ -61,6 +53,12 @@ pub fn check_tree(root: &Path, destination: TreeDestination) -> io::Result<u64> 
                 path.display()
             )));
         }
+        if kind.is_symlink() && dos_attributes::read_import_flags(&path)? != 0 {
+            return Err(input_error(format!(
+                "Linux symlink cannot store NTFS DOS attributes: {}",
+                display.display()
+            )));
+        }
         if matches!(destination, TreeDestination::Ext4) && path == lost_and_found && !kind.is_dir()
         {
             return Err(input_error(
@@ -97,4 +95,45 @@ pub fn check_tree(root: &Path, destination: TreeDestination) -> io::Result<u64> 
         }
     }
     Ok(count)
+}
+
+// The imported Linux mode enforces the Windows read-only bit on regular
+// files. The xattr retains the DOS flags for a later conversion back to NTFS.
+pub fn apply_dos_attributes(source: &Path, destination: &Path) -> io::Result<()> {
+    let mut pending = vec![source.to_owned()];
+    let mut seen = HashSet::new();
+    while let Some(path) = pending.pop() {
+        let input = path.symlink_metadata()?;
+        if input.is_dir() {
+            for entry in path.read_dir()? {
+                pending.push(entry?.path());
+            }
+        }
+        if !seen.insert(input.ino()) {
+            continue;
+        }
+        let flags = dos_attributes::read_import_flags(&path)?;
+        if flags == 0 {
+            continue;
+        }
+        let relative = path.strip_prefix(source).map_err(io::Error::other)?;
+        let output = destination.join(relative);
+        let encoded = dos_attributes::encode(flags);
+        xattr::set(&output, dos_attributes::XATTR, encoded.as_bytes())?;
+        if input.is_file() && flags & dos_attributes::READ_ONLY != 0 {
+            let mode = output.symlink_metadata()?.permissions().mode();
+            fs::set_permissions(&output, fs::Permissions::from_mode(mode & !0o222))?;
+            if output.symlink_metadata()?.permissions().mode() & 0o222 != 0 {
+                return Err(io::Error::other(format!(
+                    "read-only mode was not set on {relative:?}"
+                )));
+            }
+        }
+        if xattr::get(&output, dos_attributes::XATTR)?.as_deref() != Some(encoded.as_bytes()) {
+            return Err(io::Error::other(format!(
+                "DOS attributes differ on {relative:?}"
+            )));
+        }
+    }
+    Ok(())
 }

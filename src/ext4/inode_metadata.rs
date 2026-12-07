@@ -8,7 +8,7 @@ pub struct InodeTime {
     pub nanos: u32,
 }
 
-fn inode_extra_end(raw: &[u8]) -> io::Result<usize> {
+pub(super) fn inode_extra_end(raw: &[u8]) -> io::Result<usize> {
     if raw.len() == 128 {
         return Ok(128);
     }

@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
+use ext4_to_ntfs::dos_attributes;
 use ext4_to_ntfs::ext4::Ext4Reader;
 use ext4_to_ntfs::filesystem_checks::{check_ext4, check_ntfs};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
@@ -69,6 +70,13 @@ fn verify_ntfs(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unrelated ext4 entries share an NTFS record",
+            ));
+        }
+        let expected_flags = reader.inode_dos_attributes(inode)?;
+        if expected_flags != 0 && dos_attributes::read_import_flags(&path)? != expected_flags {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("NTFS DOS attributes differ at {}", path.display()),
             ));
         }
         if let Some(children) = directories.get(&inode) {

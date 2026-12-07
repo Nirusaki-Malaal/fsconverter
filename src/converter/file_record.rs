@@ -183,7 +183,8 @@ pub(super) fn write_record(
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file has no directory entry"))?;
     let sparse = data.sparse();
-    let flags = FILE_ATTR_ARCHIVE | if sparse { FILE_ATTR_SPARSE_FILE } else { 0 };
+    let flags =
+        node.dos_attributes | FILE_ATTR_ARCHIVE | if sparse { FILE_ATTR_SPARSE_FILE } else { 0 };
     let si = build_resident_attr(
         AT_STANDARD_INFORMATION,
         &[],

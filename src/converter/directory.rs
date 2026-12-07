@@ -3,7 +3,7 @@ use std::io;
 use crate::ext4::{FsNode, BLOCK_SIZE};
 use crate::ntfs_format::{
     assemble_mft_record, build_i30_index, build_non_resident_attr, build_resident_attr,
-    build_standard_info, encode_runlist, get_u16, get_u32, put_u64, str_to_utf16,
+    build_standard_info, encode_runlist, get_u16, get_u32, put_u32, put_u64, str_to_utf16,
     unix_to_ntfs_time, DirIndexItem, UpCaseTable, AT_BITMAP, AT_FILE_NAME, AT_INDEX_ALLOCATION,
     AT_INDEX_ROOT, AT_STANDARD_INFORMATION, CLUSTER_SIZE, FILE_ATTR_DIRECTORY, MFT_ATTRS_OFFSET,
     MFT_RECORD_SIZE, MFT_REC_IN_USE, MFT_REC_IS_DIRECTORY,
@@ -40,6 +40,8 @@ pub(super) fn build_record(
                 _ => continue,
             };
             let value = usize::from(get_u16(attr, 20));
+            let flags = get_u32(attr, value + times_offset + 32);
+            put_u32(attr, value + times_offset + 32, flags | node.dos_attributes);
             for (i, ticks) in [cr, mt, ct, at].into_iter().enumerate() {
                 put_u64(attr, value + times_offset + 8 * i, ticks);
             }
@@ -51,7 +53,7 @@ pub(super) fn build_record(
             &[],
             0,
             0,
-            &build_standard_info(cr, mt, ct, at, FILE_ATTR_DIRECTORY),
+            &build_standard_info(cr, mt, ct, at, FILE_ATTR_DIRECTORY | node.dos_attributes),
         );
         let mut a = vec![si_attr];
         let mut nid = 1u16;

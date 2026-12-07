@@ -142,7 +142,7 @@ pub(super) fn build_directory_entries(
                 at,
                 alloc_sz,
                 data_sz,
-                fattrs,
+                fattrs | child_node.dos_attributes,
                 &name_utf16,
             );
 

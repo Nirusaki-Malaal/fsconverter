@@ -28,7 +28,7 @@ pub fn apply_script(image_path: &Path, script: &Path) -> io::Result<Output> {
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "debugfs timestamp update failed: {}",
+            "debugfs inode update failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )));
     }

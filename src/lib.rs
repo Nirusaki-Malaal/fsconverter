@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bitmap;
+pub mod dos_attributes;
 pub mod ext4;
 pub mod filesystem_checks;
 pub mod image_io;

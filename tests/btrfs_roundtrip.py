@@ -187,6 +187,61 @@ def ntfs_cases(root, binary):
     print("Verified case-sensitive NTFS extraction and refusal of streams, subvolumes, and multi-device images", flush=True)
 
 
+def ntfs_dos_attributes(root, binary):
+    source = root / "dos-attributes.img"
+    make_ntfs(source, root / "dos-format", {"report": b"read-only payload"})
+    point = root / "dos-source"
+    point.mkdir()
+    run("ntfs-3g", source, point)
+    try:
+        (point / "folder").mkdir()
+        os.link(point / "report", point / "alias")
+        os.setxattr(point / "report", "system.ntfs_attrib", struct.pack("<I", 0x27))
+        os.setxattr(point / "folder", "system.ntfs_attrib", struct.pack("<I", 0x16))
+    finally:
+        run("fusermount3", "-u", point)
+
+    forward = binary.with_name("ext4-to-ntfs")
+    reverse = binary.with_name("ntfs-to-ext4")
+    for kind in ("ext4", "btrfs"):
+        image = root / f"dos-{kind}.img"
+        if kind == "ext4":
+            run(reverse, "--verify-data", source, image)
+        else:
+            run("cp", "--sparse=always", source, image)
+            convert(binary, image, "btrfs", "--allow-lossy-metadata")
+        with mount(root / f"dos-{kind}-check", image, kind) as dest:
+            assert (dest / "report").read_bytes() == b"read-only payload"
+            assert (dest / "report").stat().st_mode & 0o222 == 0
+            assert (dest / "report").stat().st_ino == (dest / "alias").stat().st_ino
+            assert os.getxattr(dest / "alias", "user.ntfs.dos_attributes") == b"00000007"
+            assert os.getxattr(dest / "folder", "user.ntfs.dos_attributes") == b"00000006"
+        if kind == "ext4":
+            run(forward, image, "--commit", "--allow-lossy-metadata", "--verify-data")
+        else:
+            convert(binary, image, "ntfs", "--allow-lossy-metadata")
+        # Check the actual Windows-facing flags after the round trip.
+        result = root / f"dos-{kind}-ntfs"
+        result.mkdir()
+        run("ntfs-3g", "-o", "ro", image, result)
+        try:
+            for name, expected in (("report", 7), ("alias", 7), ("folder", 6)):
+                assert struct.unpack("<I", os.getxattr(result / name, "system.ntfs_attrib"))[0] & 7 == expected
+        finally:
+            run("fusermount3", "-u", result)
+    # A 128-byte inode has no in-inode xattr area. The NTFS writer
+    # must also recover the marker from an external ext4 xattr block.
+    external = root / "dos-external-xattr.img"
+    sparse_image(external, 128)
+    run("mkfs.ext4", "-q", "-b", "4096", "-I", "128", external)
+    with mount(root / "dos-external-source", external, "ext4", writable=True) as dest:
+        path = dest / "external"
+        path.write_bytes(b"external xattr")
+        os.setxattr(path, "user.ntfs.dos_attributes", b"00000007")
+    run(forward, external, "--commit", "--allow-lossy-metadata", "--verify-data")
+    print("Verified DOS attributes and read-only modes through both NTFS round trips", flush=True)
+
+
 def preserve_protection_and_empty_directory(root, binary):
     tree = root / "protection-tree"
     tree.mkdir()
@@ -469,6 +524,7 @@ def main():
         root = Path(name)
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)
+        ntfs_dos_attributes(root, binary)
         preserve_protection_and_empty_directory(root, binary)
         metadata_behavior(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")

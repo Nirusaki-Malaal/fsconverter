@@ -8,9 +8,10 @@ use std::os::unix::fs::FileExt;
 use crate::bitmap::BitSet;
 use crate::filesystem_checks::require_clean_ext4_superblock;
 
+mod dos_xattr;
 mod inode_metadata;
 pub mod timestamp_edit;
-use inode_metadata::{read_posix_metadata, read_times, PosixMetadata};
+use inode_metadata::{inode_extra_end, read_posix_metadata, read_times, PosixMetadata};
 pub use inode_metadata::{InodeTime, InodeTimes};
 
 pub const BLOCK_SIZE: u64 = 4096;
@@ -70,6 +71,7 @@ pub struct FsNode {
     pub ctime: InodeTime,
     pub crtime: InodeTime,
     pub kind: FsNodeKind,
+    pub dos_attributes: u32,
     metadata: PosixMetadata,
 }
 
@@ -838,6 +840,32 @@ impl<'a> Ext4Reader<'a> {
         self.read_dir_entries(&raw, u64::from(u32_le(&raw, 4)))
     }
 
+    fn read_dos_attributes(&self, raw: &[u8]) -> io::Result<u32> {
+        let inline = dos_xattr::inline(raw, inode_extra_end(raw)?)?;
+        let block = u64::from(u32_le(raw, 0x68)) | (u64::from(u16_le(raw, 0x76)) << 32);
+        if block == 0 {
+            return Ok(inline.unwrap_or(0));
+        }
+        let mut bytes = [0; 4096];
+        self.read_block(block, &mut bytes)?;
+        let external = dos_xattr::external(&bytes)?;
+        if inline.is_some() && external.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate ext4 DOS attributes",
+            ));
+        }
+        Ok(inline.or(external).unwrap_or(0))
+    }
+
+    pub fn inode_dos_attributes(&self, inode: u32) -> io::Result<u32> {
+        self.read_dos_attributes(&self.read_inode_raw(inode)?)
+    }
+
+    pub fn inode_mode(&self, inode: u32) -> io::Result<u16> {
+        Ok(u16_le(&self.read_inode_raw(inode)?, 0))
+    }
+
     pub fn inode_times(&self, inode: u32) -> io::Result<InodeTimes> {
         read_times(&self.read_inode_raw(inode)?)
     }
@@ -1012,6 +1040,7 @@ impl<'a> Ext4Reader<'a> {
                     crtime: times.created,
                     kind,
                     metadata: read_posix_metadata(&raw)?,
+                    dos_attributes: self.read_dos_attributes(&raw)?,
                 },
             );
         }

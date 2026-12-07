@@ -4,6 +4,7 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
+use ext4_to_ntfs::dos_attributes;
 use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, record_timestamps};
 use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
 
@@ -83,6 +84,31 @@ fn read_directory_matches(
     Ok(())
 }
 
+fn record_dos_attributes(
+    script: &mut impl Write,
+    source: &Path,
+    inode: u32,
+    reader: &Ext4Reader<'_>,
+    regular: bool,
+) -> io::Result<Option<(u32, u16)>> {
+    let flags = dos_attributes::read_import_flags(source)?;
+    if flags == 0 {
+        return Ok(None);
+    }
+    let mut mode = reader.inode_mode(inode)?;
+    if regular && flags & dos_attributes::READ_ONLY != 0 {
+        mode &= !0o222;
+        writeln!(script, "set_inode_field <{inode}> mode 0{mode:o}")?;
+    }
+    writeln!(
+        script,
+        "ea_set <{inode}> {} {}",
+        dos_attributes::XATTR,
+        dos_attributes::encode(flags)
+    )?;
+    Ok(Some((flags, mode)))
+}
+
 pub fn copy_and_verify(
     root: &Path,
     image: &File,
@@ -95,6 +121,7 @@ pub fn copy_and_verify(
     let mut commands = BufWriter::new(script.as_file_mut());
     let mut pending = vec![(root.to_path_buf(), EXT4_ROOT)];
     let mut new_times = Vec::new();
+    let mut new_attributes = Vec::new();
     let mut by_source_inode = HashMap::new();
     let mut by_target_inode = HashMap::new();
     let mut buffers = Box::new([[0; 65536]; 2]);
@@ -116,6 +143,15 @@ pub fn copy_and_verify(
                 io::ErrorKind::InvalidData,
                 "unrelated NTFS entries share an ext4 inode",
             ));
+        }
+        if let Some((flags, mode)) = record_dos_attributes(
+            &mut commands,
+            &source_path,
+            inode,
+            &reader,
+            metadata.is_file(),
+        )? {
+            new_attributes.push((inode, flags, mode));
         }
         let desired = read_source_times(&source_path).map_err(|err| {
             io::Error::new(err.kind(), format!("{}: {err}", source_path.display()))
@@ -145,7 +181,7 @@ pub fn copy_and_verify(
     }
     commands.flush()?;
     drop(commands);
-    if new_times.is_empty() {
+    if new_times.is_empty() && new_attributes.is_empty() {
         return Ok(());
     }
 
@@ -155,6 +191,14 @@ pub fn copy_and_verify(
             return Err(io::Error::other(format!(
                 "could not preserve timestamps on ext4 inode {inode}: {}",
                 String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+    }
+    for (inode, flags, mode) in new_attributes {
+        if reader.inode_dos_attributes(inode)? != flags || reader.inode_mode(inode)? != mode {
+            return Err(io::Error::other(format!(
+                "could not preserve DOS attributes on ext4 inode {inode}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
     }
