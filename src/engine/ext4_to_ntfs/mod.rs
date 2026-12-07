@@ -13,6 +13,7 @@ use std::time::Instant;
 use self::writer::convert_ext4_to_ntfs;
 use crate::adapters::{ext4 as ext4_adapter, ntfs, Filesystem};
 use crate::filesystems::ext4::FsNodeKind;
+use crate::image::block::open_preview;
 use crate::image::checks::ext4_quota_features;
 use crate::metadata::OmittedEntries;
 
@@ -45,30 +46,25 @@ pub fn convert(
     let started = Instant::now();
     let report = match mode {
         ConversionMode::Commit { .. } => staging::commit(target, timestamps, |file, size| {
-            convert_image(file, size, target, label, temp_dir, mode, timestamps)
+            convert_image(file, size, 0, target, label, temp_dir, mode, timestamps)
         }),
         ConversionMode::DryRun | ConversionMode::Preflight { .. } => {
-            let mut file = File::open(target)?;
+            let (mut file, start_sector) = open_preview(target)?;
             let size = file.seek(SeekFrom::End(0))?;
-            convert_image(&file, size, target, label, temp_dir, mode, None)
+            convert_image(
+                &file,
+                size,
+                start_sector,
+                target,
+                label,
+                temp_dir,
+                mode,
+                None,
+            )
         }
     }?;
     print_report(report, started);
     Ok(())
-}
-
-fn detect_part_start_sector(target_path: &Path) -> u64 {
-    if let Ok(canon) = std::fs::canonicalize(target_path) {
-        if let Some(name) = canon.file_name().and_then(|s| s.to_str()) {
-            let sysfs = format!("/sys/class/block/{name}/start");
-            if let Ok(txt) = std::fs::read_to_string(&sysfs) {
-                if let Ok(v) = txt.trim().parse::<u64>() {
-                    return v;
-                }
-            }
-        }
-    }
-    0
 }
 
 fn format_mib(bytes: u64) -> String {
@@ -82,6 +78,7 @@ fn format_mib(bytes: u64) -> String {
 fn convert_image(
     file: &File,
     dev_bytes: u64,
+    part_start_sector: u64,
     target_path: &Path,
     label: &str,
     temp_dir: &Path,
@@ -208,11 +205,6 @@ fn convert_image(
         scan.skipped_special
     );
 
-    let part_start_sector = if file.metadata()?.is_file() {
-        0
-    } else {
-        detect_part_start_sector(target_path)
-    };
     println!("[2/3] Synthesizing NTFS 3.1 metadata in free ext4 space (part_start={part_start_sector}s)...");
     let verify = matches!(
         mode,
