@@ -14,6 +14,7 @@ use std::process;
 use std::time::Instant;
 
 use crate::converter::{convert_ext4_to_ntfs, ConversionReport};
+use ext4_to_ntfs::timestamp_manifest::{self, TimestampManifest};
 use ext4_to_ntfs::{bitmap, ext4};
 
 use crate::ext4::{Ext4Reader, FsNodeKind};
@@ -81,6 +82,7 @@ fn run() -> io::Result<()> {
     let mut allow_skipped = false;
     let mut allow_lossy_metadata = false;
     let mut verify_data = false;
+    let mut manifest_path = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -90,6 +92,15 @@ fn run() -> io::Result<()> {
             "--allow-lossy-metadata" => allow_lossy_metadata = true,
             "--verify-data" => verify_data = true,
             "--dry-run" => commit = false,
+            "--source-timestamps" if manifest_path.is_none() => {
+                i += 1;
+                manifest_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "missing source timestamp manifest path",
+                    )
+                })?));
+            }
             "--label" => {
                 i += 1;
                 if i >= args.len() {
@@ -137,9 +148,19 @@ fn run() -> io::Result<()> {
             "--verify-data requires --commit",
         ));
     }
+    if manifest_path.is_some() && (!commit || !verify_data) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source timestamps require --commit and --verify-data",
+        ));
+    }
+    let timestamps = manifest_path
+        .as_deref()
+        .map(timestamp_manifest::read)
+        .transpose()?;
     let t0 = Instant::now();
     let report = if commit {
-        forward_image::commit(&target_path, |file, size| {
+        forward_image::commit(&target_path, timestamps.as_ref(), |file, size| {
             convert_image(
                 file,
                 size,
@@ -151,6 +172,7 @@ fn run() -> io::Result<()> {
                     allow_lossy_metadata,
                     verify_data,
                 },
+                timestamps.as_ref(),
             )
         })?
     } else {
@@ -163,6 +185,7 @@ fn run() -> io::Result<()> {
             &label,
             &temp_dir,
             ConversionMode::DryRun,
+            None,
         )?
     };
     print_report(report, t0);
@@ -176,6 +199,7 @@ fn convert_image(
     label: &str,
     temp_dir: &std::path::Path,
     mode: ConversionMode,
+    timestamps: Option<&TimestampManifest>,
 ) -> io::Result<ConversionReport> {
     let dry_run = matches!(mode, ConversionMode::DryRun);
     if dev_bytes < 4 * 1024 * 1024 {
@@ -207,7 +231,7 @@ fn convert_image(
     );
 
     println!("[1/3] Scanning ext4 filesystem (read-only)...");
-    let scan = {
+    let mut scan = {
         let reader = Ext4Reader::open(file, dev_bytes)?;
         println!(
             "      ext4 label='{}', blocks={} ({} B/blk), groups={}, inodes={}",
@@ -219,6 +243,32 @@ fn convert_image(
         );
         reader.scan()?
     };
+
+    if let Some(timestamps) = timestamps {
+        let mut count = 0;
+        for (&inode, node) in &mut scan.nodes {
+            if matches!(node.kind, FsNodeKind::Symlink) {
+                continue;
+            }
+            let time = timestamps.get(&inode).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing source timestamps for inode {inode}"),
+                )
+            })?;
+            count += 1;
+            node.crtime = time.created;
+            node.mtime = time.modified;
+            node.atime = time.accessed;
+            node.ctime = time.changed;
+        }
+        if count != timestamps.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source timestamp manifest contains entries absent from the staged image",
+            ));
+        }
+    }
 
     if let ConversionMode::Commit {
         allow_skipped: false,

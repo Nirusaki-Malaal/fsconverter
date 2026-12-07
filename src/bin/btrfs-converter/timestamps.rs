@@ -7,20 +7,34 @@ use std::time::UNIX_EPOCH;
 
 use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, record_timestamps};
 use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
+use ext4_to_ntfs::{ntfs_times, timestamp_manifest::TimestampManifest};
+
+use super::filesystem::Filesystem;
 
 use super::tree_metadata::InodePairs;
 
-fn checked_time(seconds: i64, nanos: u32, field: &str, path: &Path) -> io::Result<InodeTime> {
+fn checked_time(
+    seconds: i64,
+    nanos: u32,
+    field: &str,
+    path: &Path,
+    destination: Filesystem,
+) -> io::Result<InodeTime> {
     let time = InodeTime { seconds, nanos };
-    if !time.fits_ext4() {
+    let valid = if destination == Filesystem::Ntfs {
+        ntfs_times::to_filetime(time).is_some()
+    } else {
+        time.fits_ext4()
+    };
+    if !valid {
         return Err(super::invalid(format!(
-            "{field} timestamp outside the ext4 range on {path:?}"
+            "{field} timestamp outside the {destination} range on {path:?}"
         )));
     }
     Ok(time)
 }
 
-fn source_times(input: &Metadata, path: &Path) -> io::Result<InodeTimes> {
+fn source_times(input: &Metadata, path: &Path, destination: Filesystem) -> io::Result<InodeTimes> {
     let created = input.created().map_err(|err| {
         io::Error::new(
             err.kind(),
@@ -38,19 +52,28 @@ fn source_times(input: &Metadata, path: &Path) -> io::Result<InodeTimes> {
             nanos.rem_euclid(1_000_000_000) as u32,
             "creation",
             path,
+            destination,
         )?,
-        accessed: checked_time(input.atime(), input.atime_nsec() as u32, "access", path)?,
+        accessed: checked_time(
+            input.atime(),
+            input.atime_nsec() as u32,
+            "access",
+            path,
+            destination,
+        )?,
         modified: checked_time(
             input.mtime(),
             input.mtime_nsec() as u32,
             "modification",
             path,
+            destination,
         )?,
         changed: checked_time(
             input.ctime(),
             input.ctime_nsec() as u32,
             "inode change",
             path,
+            destination,
         )?,
     })
 }
@@ -73,24 +96,32 @@ fn visit_source(
     Ok(())
 }
 
-pub fn preflight(source: &Path) -> io::Result<()> {
+pub fn preflight(source: &Path, destination: Filesystem) -> io::Result<()> {
     let mut checked = HashSet::new();
     visit_source(source, |input, relative| {
-        if checked.insert(input.ino()) {
-            source_times(input, relative)?;
+        if carries_times(input, destination) && checked.insert(input.ino()) {
+            source_times(input, relative, destination)?;
         }
         Ok(())
     })
 }
 
-pub fn collect(source: &Path, target: &Path) -> io::Result<HashMap<u32, InodeTimes>> {
+fn carries_times(input: &Metadata, destination: Filesystem) -> bool {
+    destination != Filesystem::Ntfs || input.is_file() || input.is_dir()
+}
+
+pub fn collect(
+    source: &Path,
+    target: &Path,
+    destination: Filesystem,
+) -> io::Result<TimestampManifest> {
     let mut times = HashMap::new();
     let mut links = InodePairs::default();
     visit_source(source, |input, relative| {
         let output = target.join(relative).symlink_metadata()?;
-        if links.record(input, output.ino(), relative)? {
+        if links.record(input, output.ino(), relative)? && carries_times(input, destination) {
             let inode = u32::try_from(output.ino()).map_err(io::Error::other)?;
-            times.insert(inode, source_times(input, relative)?);
+            times.insert(inode, source_times(input, relative, destination)?);
         }
         Ok(())
     })?;

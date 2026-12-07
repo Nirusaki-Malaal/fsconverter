@@ -49,9 +49,8 @@ pub fn make_mft_ref(mft_no: u64, seq: u16) -> u64 {
 
 #[inline]
 pub fn unix_to_ntfs_time(time: InodeTime) -> u64 {
-    let ticks = (i128::from(time.seconds) + 11_644_473_600) * 10_000_000
-        + i128::from(time.nanos / 100);
-    ticks.clamp(0, i128::from(u64::MAX)) as u64
+    ext4_to_ntfs::ntfs_times::to_filetime(time)
+        .expect("ext4 timestamps and validated overrides fit FILETIME")
 }
 
 #[inline]

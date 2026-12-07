@@ -18,6 +18,7 @@ use ext4_to_ntfs::filesystem_checks::{
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
 use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination, MAX_LINK_NAMES};
+use ext4_to_ntfs::timestamp_manifest::{self, TimestampManifest};
 
 use super::filesystem::{capture, ensure_no_subvolumes, has_btrfs_quotas, Filesystem};
 use super::mount::LoopMount;
@@ -419,7 +420,7 @@ fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
     if to_ntfs && !options.allow_lossy_metadata {
         super::reservations::transfer(source, None)?;
     }
-    super::timestamps::preflight(source)?;
+    super::timestamps::preflight(source, options.destination)?;
     Ok(())
 }
 
@@ -472,7 +473,14 @@ fn btrfs_to_other(
     check_btrfs_tree(original.path(), options)?;
     if options.destination == Filesystem::Ext4 {
         staged.file().set_len(size)?;
-        populate_ext4(original.path(), staged.path(), size, label, true)?;
+        let times = populate_ext4(
+            original.path(),
+            staged.path(),
+            size,
+            label,
+            Filesystem::Ext4,
+        )?;
+        super::timestamps::apply(staged.path(), &times)?;
         return original.close();
     }
 
@@ -486,11 +494,15 @@ fn btrfs_to_other(
         .create_new(true)
         .open(&work)?
         .set_len(size)?;
-    populate_ext4(original.path(), &work, size, "", false)?;
+    let times = populate_ext4(original.path(), &work, size, "", Filesystem::Ntfs)?;
+    let manifest = tempfile::NamedTempFile::new_in(work.parent().expect("staged image directory"))?;
+    timestamp_manifest::write(std::io::BufWriter::new(manifest.as_file()), &times)?;
     original.close()?;
     let converter = env::current_exe()?.with_file_name("ext4-to-ntfs");
     let mut cmd = Command::new(converter);
-    cmd.arg(&work).args(["--commit", "--verify-data"]);
+    cmd.arg(&work)
+        .args(["--commit", "--verify-data", "--source-timestamps"])
+        .arg(manifest.path());
     if !label.is_empty() {
         cmd.arg("--label").arg(label);
     }
@@ -549,8 +561,8 @@ fn populate_ext4(
     image: &Path,
     size: u64,
     label: &str,
-    preserve_reservations: bool,
-) -> io::Result<()> {
+    destination: Filesystem,
+) -> io::Result<TimestampManifest> {
     let inodes = (count_ext4_inodes(source)? + 128).max(size / 16384);
     let mut cmd = Command::new("mkfs.ext4");
     cmd.args([
@@ -575,14 +587,14 @@ fn populate_ext4(
     let mut converted = LoopMount::open(image, Filesystem::Ext4, true)?;
     fs::remove_dir(converted.path().join("lost+found"))?;
     sync_tree(source, converted.path(), TreeAttributes::BtrfsExport)?;
-    if preserve_reservations {
+    if destination == Filesystem::Ext4 {
         super::reservations::transfer(source, Some(converted.path()))?;
     }
     super::protection::preserve(source, converted.path())?;
     verify_tree(source, converted.path(), TreeAttributes::BtrfsExport)?;
-    let times = super::timestamps::collect(source, converted.path())?;
+    let times = super::timestamps::collect(source, converted.path(), destination)?;
     converted.close()?;
-    super::timestamps::apply(image, &times)
+    Ok(times)
 }
 
 fn trailing_slash(path: &Path) -> OsString {
@@ -622,6 +634,9 @@ fn rsync_command(attributes: TreeAttributes) -> Command {
                 "-X",
                 "--filter=-x system.*",
                 "--filter=-x btrfs.compression",
+                // Export timestamps are restored offline or written directly to NTFS.
+                "--no-times",
+                "--no-atimes",
             ]);
         }
     }
@@ -652,13 +667,8 @@ fn restore_posix_attributes(source: &Path, destination: &Path) -> io::Result<()>
 }
 
 fn verify_tree(source: &Path, destination: &Path, attributes: TreeAttributes) -> io::Result<()> {
-    let mut command = rsync_command(attributes);
-    if matches!(attributes, TreeAttributes::BtrfsExport) {
-        // This stage restores and verifies timestamps offline after unmounting.
-        command.args(["--no-times", "--no-atimes"]);
-    }
     let result = capture(
-        command
+        rsync_command(attributes)
             .args([
                 "--dry-run",
                 "--checksum",

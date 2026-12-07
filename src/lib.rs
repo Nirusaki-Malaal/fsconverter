@@ -8,3 +8,4 @@ pub mod image_io;
 pub mod ntfs_mount;
 pub mod ntfs_times;
 pub mod ntfs_tree;
+pub mod timestamp_manifest;

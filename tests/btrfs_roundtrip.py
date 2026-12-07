@@ -809,15 +809,37 @@ def btrfs_export_timestamp_boundaries(root, binary):
     invalid_image = root / "time-out-of-range.img"
     sparse_image(invalid_image, 256)
     run("mkfs.btrfs", "-q", "-K", invalid_image)
+    wide_times = {
+        "early": (-2_208_988_800 * 10**9 + 123_456_789, 0),
+        "future": (0, 16_725_225_600 * 10**9 + 987_654_321),
+    }
     with mount(root / "time-out-of-range-source", invalid_image, "btrfs", writable=True) as source:
-        (source / "early").touch()
-        os.utime(source / "early", ns=(-2_208_988_800 * 10**9, 0))
+        for name, times in wide_times.items():
+            (source / name).write_bytes(name.encode())
+            os.utime(source / name, ns=times)
+            observed = (source / name).stat()
+            assert (observed.st_atime_ns, observed.st_mtime_ns) == times
+        os.link(source / "early", source / "early-alias")
     before = checksum(invalid_image)
-    for kind in ("ext4", "ntfs"):
-        for flags in ((), ("--commit",)):
-            expect_error(binary, invalid_image, "--to", kind, *flags,
-                         message=b'access timestamp outside the ext4 range on "early"')
-        assert checksum(invalid_image) == before
+    for flags in ((), ("--commit",)):
+        expect_error(binary, invalid_image, "--to", "ext4", *flags, message=b"timestamp outside the ext4 range")
+    assert checksum(invalid_image) == before
+    run(binary, invalid_image, "--to", "ntfs")
+    convert(binary, invalid_image, "ntfs")
+    mounted = root / "wide-times-ntfs"
+    mounted.mkdir()
+    run("ntfs-3g", "-o", "ro,norecover", invalid_image, mounted)
+    try:
+        assert (mounted / "early").stat().st_ino == (mounted / "early-alias").stat().st_ino
+        for name, times in wide_times.items():
+            _, modified, accessed, _ = struct.unpack(
+                "=QQQQ", os.getxattr(mounted / name, "system.ntfs_times")
+            )
+            expected = tuple(116_444_736_000_000_000 + value // 100 for value in times)
+            assert (accessed, modified) == expected
+    finally:
+        run("fusermount3", "-u", mounted)
+
     print("Verified Btrfs timestamp boundaries through ext4 and an NTFS round trip", flush=True)
 
 
