@@ -12,7 +12,7 @@ use crate::ntfs_format::{
 use super::disk::SafeDiskWriter;
 
 type Record = [u8; MFT_RECORD_SIZE];
-use ext4_to_ntfs::ntfs_tree::MAX_LINK_NAMES;
+use crate::adapters::ntfs::MAX_LINK_NAMES;
 const ATTR_SPACE: usize = MFT_RECORD_SIZE - MFT_ATTRS_OFFSET - MFT_END_ATTR_SIZE;
 
 pub(super) struct FileData<'a> {

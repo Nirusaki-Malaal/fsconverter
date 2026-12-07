@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 
+use crate::adapters::ntfs::sanitize_dir_names;
 use crate::ext4::{Ext4ScanResult, FsNodeKind, BLOCK_SIZE};
 use crate::ntfs_format::{
     align8, build_file_name_value, make_mft_ref, put_u64, resident_attr_size, str_to_utf16,
@@ -9,7 +10,6 @@ use crate::ntfs_format::{
     MFT_END_ATTR_SIZE, MFT_RECORD_SIZE, STANDARD_INFO_SIZE,
 };
 use crate::ntfs_template::NtfsTemplate;
-use crate::windows_names::sanitize_dir_names;
 
 use super::{disk::SafeDiskWriter, EXT4_ROOT_INO};
 
@@ -67,7 +67,8 @@ pub(super) fn build_directory_entries(
         } else {
             &empty_set
         };
-        let (clean_names, renames) = sanitize_dir_names(&raw_names, &tmpl.upcase, reserved);
+        let (clean_names, renames) =
+            sanitize_dir_names(&raw_names, |name| tmpl.upcase.fold_utf16(name), reserved);
         rename_count += renames.len();
         rename_preview.extend(
             renames

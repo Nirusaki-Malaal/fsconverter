@@ -1,3 +1,4 @@
+use ext4_to_ntfs::adapters::Filesystem;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -13,7 +14,7 @@ fn read_source_times(path: &Path) -> io::Result<InodeTimes> {
     let times = ntfs_times::read(path)?;
     if [times.created, times.accessed, times.modified, times.changed]
         .into_iter()
-        .all(|time| time.fits_ext4())
+        .all(|time| Filesystem::Ext4.accepts_timestamp(time))
     {
         return Ok(times);
     }

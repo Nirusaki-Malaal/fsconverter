@@ -7,7 +7,6 @@ use std::os::unix::fs::FileExt;
 
 use crate::bitmap::BitSet;
 use crate::filesystem_checks::require_clean_ext4_superblock;
-use crate::ntfs_tree::loses_posix_permissions;
 
 mod dos_xattr;
 mod inode_metadata;
@@ -17,7 +16,7 @@ pub use inode_metadata::{InodeTime, InodeTimes};
 
 pub const BLOCK_SIZE: u64 = 4096;
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
-const EXT4_ROOT_INO: u32 = 2;
+pub(crate) const EXT4_ROOT_INO: u32 = 2;
 
 const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
@@ -74,7 +73,7 @@ pub struct FsNode {
     pub crtime: InodeTime,
     pub kind: FsNodeKind,
     pub dos_attributes: u32,
-    metadata: PosixMetadata,
+    pub(crate) metadata: PosixMetadata,
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +115,6 @@ pub struct Ext4ScanResult {
     /// Block numbers of ext4 backup superblocks to scrub after writing the boot record.
     pub backup_superblocks: Vec<u64>,
     pub skipped_special: usize,
-    pub metadata_loss: usize,
     pub preallocated_files: usize,
     pub verity_files: usize,
 }
@@ -1086,20 +1084,6 @@ impl<'a> Ext4Reader<'a> {
             );
         }
 
-        // Retain lost+found like any other directory. Its conventional mode
-        // of 0700 is a formatter default in addition to ordinary mode 0755.
-        let recovery_inode = match nodes.get(&EXT4_ROOT_INO).map(|node| &node.kind) {
-            Some(FsNodeKind::Dir { children }) => children
-                .iter()
-                .find_map(|(name, inode)| (name == "lost+found").then_some(*inode)),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid ext4 root directory",
-                ))
-            }
-        };
-
         // Record backup superblock block numbers for post-commit scrubbing
         let mut backup_superblocks = Vec::new();
         for g in 1..self.sb.num_groups {
@@ -1112,26 +1096,6 @@ impl<'a> Ext4Reader<'a> {
             }
         }
 
-        let metadata_loss = nodes
-            .iter()
-            .filter(|&(&inode, node)| {
-                let directory = match node.kind {
-                    FsNodeKind::Dir { .. } => true,
-                    FsNodeKind::File { .. } => false,
-                    FsNodeKind::Symlink => return false,
-                };
-                let meta = node.metadata;
-                loses_posix_permissions(
-                    meta.mode,
-                    meta.uid,
-                    meta.gid,
-                    directory,
-                    Some(inode) == recovery_inode,
-                ) || meta.xattrs
-                    || meta.nonportable_flags
-            })
-            .count();
-
         Ok(Ext4ScanResult {
             superblock: self.sb.clone(),
             dev_bytes: self.dev_bytes,
@@ -1140,7 +1104,6 @@ impl<'a> Ext4Reader<'a> {
             nodes,
             backup_superblocks,
             skipped_special,
-            metadata_loss,
             preallocated_files,
             verity_files,
         })

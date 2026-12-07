@@ -9,7 +9,7 @@ use std::process::{self, Command};
 
 use rustix::fs::{fallocate, ioctl_getflags, ioctl_setflags, FallocateFlags, IFlags};
 
-use super::filesystem::capture;
+use ext4_to_ntfs::image_io::capture;
 
 #[derive(Debug)]
 struct Extent {

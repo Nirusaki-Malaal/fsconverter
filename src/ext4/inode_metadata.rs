@@ -73,12 +73,12 @@ pub(super) fn read_times(raw: &[u8]) -> io::Result<InodeTimes> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PosixMetadata {
-    pub(super) mode: u16,
-    pub(super) uid: u32,
-    pub(super) gid: u32,
-    pub(super) xattrs: bool,
-    pub(super) nonportable_flags: bool,
+pub(crate) struct PosixMetadata {
+    pub(crate) mode: u16,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) xattrs: bool,
+    pub(crate) nonportable_flags: bool,
 }
 
 pub(super) fn read_posix_metadata(raw: &[u8]) -> io::Result<PosixMetadata> {

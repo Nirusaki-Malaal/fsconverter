@@ -49,7 +49,7 @@ pub fn make_mft_ref(mft_no: u64, seq: u16) -> u64 {
 
 #[inline]
 pub fn unix_to_ntfs_time(time: InodeTime) -> u64 {
-    ext4_to_ntfs::ntfs_times::to_filetime(time)
+    crate::ntfs_times::to_filetime(time)
         .expect("ext4 timestamps and validated overrides fit FILETIME")
 }
 

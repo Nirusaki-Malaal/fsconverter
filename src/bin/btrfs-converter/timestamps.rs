@@ -7,9 +7,9 @@ use std::time::UNIX_EPOCH;
 
 use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, record_timestamps};
 use ext4_to_ntfs::ext4::{Ext4Reader, InodeTime, InodeTimes};
-use ext4_to_ntfs::{ntfs_times, timestamp_manifest::TimestampManifest};
+use ext4_to_ntfs::timestamp_manifest::TimestampManifest;
 
-use super::filesystem::Filesystem;
+use ext4_to_ntfs::adapters::Filesystem;
 
 use super::tree_metadata::InodePairs;
 
@@ -21,12 +21,7 @@ fn checked_time(
     destination: Filesystem,
 ) -> io::Result<InodeTime> {
     let time = InodeTime { seconds, nanos };
-    let valid = if destination == Filesystem::Ntfs {
-        ntfs_times::to_filetime(time).is_some()
-    } else {
-        time.fits_ext4()
-    };
-    if !valid {
+    if !destination.accepts_timestamp(time) {
         return Err(super::invalid(format!(
             "{field} timestamp outside the {destination} range on {path:?}"
         )));

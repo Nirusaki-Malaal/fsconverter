@@ -55,21 +55,8 @@ pub fn convert_ext4_to_ntfs(
     dry_run: bool,
     verify: bool,
 ) -> io::Result<ConversionReport> {
-    let effective_label = if !label.is_empty() {
-        label.to_string()
-    } else if !scan.superblock.volume_label.is_empty() {
-        scan.superblock.volume_label.clone()
-    } else {
-        "NTFS".to_string()
-    };
-
     // 1. Generate canonical NTFS 3.1 system template in sparse temp file
-    let mut tmpl = NtfsTemplate::generate(
-        scan.dev_bytes,
-        &effective_label,
-        part_start_sector,
-        temp_dir,
-    )?;
+    let mut tmpl = NtfsTemplate::generate(scan.dev_bytes, label, part_start_sector, temp_dir)?;
     let volume_clusters = tmpl.volume_clusters;
 
     let mut writer = SafeDiskWriter::new(

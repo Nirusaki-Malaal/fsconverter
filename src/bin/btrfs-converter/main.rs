@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 mod conversion;
-mod filesystem;
 mod mount;
 mod ntfs_import;
 mod protection;
@@ -17,7 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use filesystem::Filesystem;
+use ext4_to_ntfs::adapters::Filesystem;
 
 const USAGE: &str = "Usage: btrfs-converter --to {btrfs|ext4|ntfs} [--commit] [--size-mib MIB] [--label NAME] [--user-mapping FILE] [--allow-skipped] [--allow-lossy-metadata] [--] IMAGE";
 

@@ -1,25 +1,14 @@
-//! Timestamp handoff from the Btrfs exporter to the NTFS writer.
+//! Source timestamp overrides for NTFS exports.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
 use crate::ext4::{InodeTime, InodeTimes};
 use crate::ntfs_times;
 
 pub type TimestampManifest = HashMap<u32, InodeTimes>;
-
-pub fn write(mut output: impl Write, entries: &TimestampManifest) -> io::Result<()> {
-    for (inode, times) in entries {
-        write!(output, "{inode}")?;
-        for time in [times.created, times.modified, times.accessed, times.changed] {
-            write!(output, " {} {}", time.seconds, time.nanos)?;
-        }
-        writeln!(output)?;
-    }
-    output.flush()
-}
 
 pub fn read(path: &Path) -> io::Result<TimestampManifest> {
     let invalid = || {

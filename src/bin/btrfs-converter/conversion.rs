@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -7,20 +6,19 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
+use ext4_to_ntfs::adapters::{btrfs, ext4, ntfs, Filesystem, Route};
 use ext4_to_ntfs::ext4::{
     BLOCK_SIZE, EXT4_FEATURE_INCOMPAT_EA_INODE, EXT4_FEATURE_INCOMPAT_INLINE_DATA,
     EXT4_FEATURE_RO_COMPAT_BIGALLOC,
 };
 use ext4_to_ntfs::filesystem_checks::{
-    check_ext4, check_ntfs_shutdown, ext4_quota_features, read_ext4_layout, read_label, Ext4Layout,
-    EXT4_RO_COMPAT_QUOTA,
+    ext4_quota_features, read_label, Ext4Layout, EXT4_RO_COMPAT_QUOTA,
 };
-use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
+use ext4_to_ntfs::image_io::{absolute_filename, capture, run_tool, LockedSource, StagedImage};
+use ext4_to_ntfs::ntfs_conversion::{self, ConversionMode};
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
-use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination, MAX_LINK_NAMES};
-use ext4_to_ntfs::timestamp_manifest::{self, TimestampManifest};
+use ext4_to_ntfs::timestamp_manifest::TimestampManifest;
 
-use super::filesystem::{capture, ensure_no_subvolumes, has_btrfs_quotas, Filesystem};
 use super::mount::LoopMount;
 use super::{invalid, Options};
 
@@ -37,10 +35,9 @@ pub fn run(options: Options) -> io::Result<()> {
     if options.user_mapping.is_some() && origin != Filesystem::Ntfs {
         return Err(invalid("--user-mapping requires an NTFS source image"));
     }
-    if origin == destination || (origin != Filesystem::Btrfs && destination != Filesystem::Btrfs) {
-        return Err(invalid(
-            "one endpoint must be Btrfs and the two filesystems must differ",
-        ));
+    let route = Route::between(origin, destination).map_err(|_| invalid(BTRFS_ENDPOINT))?;
+    if matches!(route, Route::Ext4ToNtfs | Route::NtfsToExt4) {
+        return Err(invalid(BTRFS_ENDPOINT));
     }
     let label = match options.label.as_ref() {
         Some(value) => value.clone(),
@@ -54,53 +51,19 @@ pub fn run(options: Options) -> io::Result<()> {
         ));
     }
     origin.check(&source.path)?;
-    let ext4_plan = if origin == Filesystem::Ext4 {
-        Some(plan_ext4_to_btrfs(
-            &source,
-            size,
-            options.allow_lossy_metadata,
-        )?)
-    } else {
-        None
-    };
-    if origin == Filesystem::Btrfs && has_btrfs_quotas(&source.path)? {
-        let message = "Btrfs quota configuration and limits cannot be retained";
-        if !options.allow_lossy_metadata {
-            return Err(invalid(format!(
-                "{message}. Pass --allow-lossy-metadata to proceed"
-            )));
-        }
-        eprintln!("WARNING: {message}");
-    }
+    let plan = prepare(route, &source, size, &options)?;
     if !options.commit {
-        match origin {
-            Filesystem::Ext4 => {}
-            Filesystem::Ntfs => {
-                let mut original = checked_ntfs_import(&source, &source.path, &options)?;
-                original.close()?;
-            }
-            Filesystem::Btrfs => {
-                let mut original = LoopMount::open(&source.path, origin, false)?;
-                check_btrfs_tree(original.path(), &options)?;
-                original.close()?;
-            }
-        }
+        preview(&plan, &source, &options)?;
         source.verify_unchanged()?;
         println!("{origin} to {destination} preflight passed. Use --commit to convert the offline image.");
         return Ok(());
     }
 
     let staged = StagedImage::new(source.path.clone(), ".btrfs-converter-")?;
-    match origin {
-        Filesystem::Ext4 => ext4_to_btrfs(
-            &source,
-            &staged,
-            size,
-            &label,
-            ext4_plan.expect("ext4 source was planned"),
-        )?,
-        Filesystem::Ntfs => ntfs_to_btrfs(&source, &staged, size, &label, &options)?,
-        Filesystem::Btrfs => btrfs_to_other(&source, &staged, size, &label, &options)?,
+    match plan {
+        Plan::Ext4ToBtrfs(ext4) => ext4_to_btrfs(&source, &staged, size, &label, ext4)?,
+        Plan::NtfsToBtrfs => ntfs_to_btrfs(&source, &staged, size, &label, &options)?,
+        Plan::BtrfsExport => btrfs_to_other(&source, &staged, size, &label, &options)?,
     }
     if Filesystem::detect(staged.path())? != destination {
         return Err(io::Error::new(
@@ -108,17 +71,7 @@ pub fn run(options: Options) -> io::Result<()> {
             "wrong staged filesystem type",
         ));
     }
-    let expected_label = if destination == Filesystem::Ntfs && label.is_empty() {
-        "NTFS"
-    } else {
-        &label
-    };
-    if read_label(staged.path())? != expected_label {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "staged volume label differs from the requested label",
-        ));
-    }
+    destination.check_output_label(staged.path(), &label)?;
     destination.check(staged.path())?;
     run_tool(
         Command::new("cp")
@@ -132,6 +85,47 @@ pub fn run(options: Options) -> io::Result<()> {
         source.path.display()
     );
     Ok(())
+}
+
+const BTRFS_ENDPOINT: &str = "one endpoint must be Btrfs and the two filesystems must differ";
+
+enum Plan {
+    Ext4ToBtrfs(Ext4Plan),
+    NtfsToBtrfs,
+    BtrfsExport,
+}
+
+fn prepare(route: Route, source: &LockedSource, size: u64, options: &Options) -> io::Result<Plan> {
+    match route {
+        Route::Ext4ToBtrfs => Ok(Plan::Ext4ToBtrfs(plan_ext4_to_btrfs(
+            source,
+            size,
+            options.allow_lossy_metadata,
+        )?)),
+        Route::NtfsToBtrfs => Ok(Plan::NtfsToBtrfs),
+        Route::BtrfsToExt4 | Route::BtrfsToNtfs => {
+            if btrfs::has_btrfs_quotas(&source.path)? {
+                confirm_btrfs_loss(
+                    "Btrfs quota configuration and limits cannot be retained",
+                    options.allow_lossy_metadata,
+                )?;
+            }
+            Ok(Plan::BtrfsExport)
+        }
+        Route::Ext4ToNtfs | Route::NtfsToExt4 => Err(invalid(BTRFS_ENDPOINT)),
+    }
+}
+
+fn preview(plan: &Plan, source: &LockedSource, options: &Options) -> io::Result<()> {
+    match plan {
+        Plan::Ext4ToBtrfs(_) => Ok(()),
+        Plan::NtfsToBtrfs => checked_ntfs_import(source, &source.path, options)?.close(),
+        Plan::BtrfsExport => {
+            let mut original = LoopMount::open(&source.path, Filesystem::Btrfs, false)?;
+            check_btrfs_tree(original.path(), options)?;
+            original.close()
+        }
+    }
 }
 
 fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
@@ -150,7 +144,7 @@ struct Ext4Plan {
 }
 
 fn plan_ext4_to_btrfs(source: &LockedSource, size: u64, allow_loss: bool) -> io::Result<Ext4Plan> {
-    let layout = read_ext4_layout(&source.file)?;
+    let layout = ext4::layout(source)?;
     let copy_reason = if layout.block_size < BLOCK_SIZE {
         Some("ext4 block size below 4096 bytes requires a staged file copy")
     } else if layout.incompat & EXT4_FEATURE_INCOMPAT_INLINE_DATA != 0 {
@@ -239,7 +233,7 @@ fn ext4_to_btrfs(
     let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
     if !plan.native {
         staged.file().set_len(size)?;
-        format_btrfs(staged.path(), size, label, Some(plan.nodesize))?;
+        btrfs::format(staged.path(), size, label, Some(plan.nodesize))?;
         let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
         sync_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
         super::reservations::transfer(original.path(), Some(converted.path()))?;
@@ -287,7 +281,7 @@ fn native_ext4_to_btrfs(
         remove_staged_ext4_xattrs(staged.path())?;
     }
     if restore_xattrs || layout.ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
-        check_ext4(staged.path())?;
+        ext4::check(staged.path())?;
     }
     let mut convert = Command::new("btrfs-convert");
     convert.arg("--no-progress");
@@ -359,15 +353,18 @@ fn checked_ntfs_import(
     probe_path: &Path,
     options: &Options,
 ) -> io::Result<ReadOnlyMount> {
-    check_ntfs_shutdown(source, probe_path)?;
-    let original = ReadOnlyMount::open(&source.path, options.user_mapping.as_deref())?;
-    check_tree(original.path(), TreeDestination::Btrfs)?;
+    let original = ntfs::open_import(
+        source,
+        probe_path,
+        options.user_mapping.as_deref(),
+        Filesystem::Btrfs,
+    )?;
     if !options.allow_lossy_metadata {
         return Err(invalid(
             "Btrfs import assigns new creation timestamps. Pass --allow-lossy-metadata to proceed",
         ));
     }
-    Ok(original)
+    Ok(original.mount)
 }
 
 fn ntfs_to_btrfs(
@@ -380,7 +377,7 @@ fn ntfs_to_btrfs(
     let mut original = checked_ntfs_import(source, staged.path(), options)?;
     eprintln!("WARNING: Btrfs will assign new creation timestamps to imported NTFS entries");
     staged.file().set_len(size)?;
-    format_btrfs(staged.path(), size, label, None)?;
+    btrfs::format(staged.path(), size, label, None)?;
     let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
     copy_tree(
         original.path(),
@@ -392,73 +389,17 @@ fn ntfs_to_btrfs(
     original.close()
 }
 
-fn format_btrfs(image: &Path, size: u64, label: &str, nodesize: Option<usize>) -> io::Result<()> {
-    let mut mkfs = Command::new("mkfs.btrfs");
-    mkfs.args(["--quiet", "--nodiscard", "--data", "single"]);
-    if let Some(nodesize) = nodesize {
-        mkfs.args(["--nodesize", &nodesize.to_string(), "--sectorsize", "4096"]);
-    }
-    let small = size < 1024 * 1024 * 1024;
-    if small && nodesize.is_none_or(|node| node == BLOCK_SIZE as usize) {
-        mkfs.args(["--mixed", "--metadata", "single"]);
-    } else {
-        mkfs.args(["--metadata", if small { "single" } else { "dup" }]);
-    }
-    if !label.is_empty() {
-        mkfs.arg("--label").arg(label);
-    }
-    run_tool(mkfs.arg(image))
-}
-
 fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
-    ensure_no_subvolumes(source)?;
+    btrfs::ensure_no_subvolumes(source)?;
     let to_ntfs = options.destination == Filesystem::Ntfs;
     if to_ntfs {
-        check_ntfs_export_entries(source, options.allow_skipped)?;
+        ntfs::plan_mounted_export(source, options.allow_skipped)?;
     }
     super::protection::check_btrfs_flags(source, to_ntfs, options.allow_lossy_metadata)?;
     if to_ntfs && !options.allow_lossy_metadata {
         super::reservations::transfer(source, None)?;
     }
     super::timestamps::preflight(source, options.destination)?;
-    Ok(())
-}
-
-fn check_ntfs_export_entries(root: &Path, allow_skipped: bool) -> io::Result<()> {
-    let mut skipped_links = 0;
-    let mut skipped_special = 0;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        for entry in dir.read_dir()? {
-            let entry = entry?;
-            if entry.file_name().to_str().is_none() {
-                let path = entry.path();
-                let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-                return Err(invalid(format!(
-                    "NTFS export filename is not valid UTF-8: {relative:?}"
-                )));
-            }
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_symlink() {
-                skipped_links += 1;
-            } else if !kind.is_file() {
-                skipped_special += 1;
-            } else if entry.metadata()?.nlink() > MAX_LINK_NAMES {
-                let path = entry.path();
-                let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-                return Err(invalid(format!(
-                    "{relative:?} exceeds the NTFS hard-link limit of {MAX_LINK_NAMES}"
-                )));
-            }
-        }
-    }
-    if !allow_skipped && (skipped_links > 0 || skipped_special > 0) {
-        return Err(invalid(format!(
-            "conversion would omit {skipped_links} symlinks and {skipped_special} special files. Pass --allow-skipped to permit this"
-        )));
-    }
     Ok(())
 }
 
@@ -495,24 +436,18 @@ fn btrfs_to_other(
         .open(&work)?
         .set_len(size)?;
     let times = populate_ext4(original.path(), &work, size, "", Filesystem::Ntfs)?;
-    let manifest = tempfile::NamedTempFile::new_in(work.parent().expect("staged image directory"))?;
-    timestamp_manifest::write(std::io::BufWriter::new(manifest.as_file()), &times)?;
     original.close()?;
-    let converter = env::current_exe()?.with_file_name("ext4-to-ntfs");
-    let mut cmd = Command::new(converter);
-    cmd.arg(&work)
-        .args(["--commit", "--verify-data", "--source-timestamps"])
-        .arg(manifest.path());
-    if !label.is_empty() {
-        cmd.arg("--label").arg(label);
-    }
-    if options.allow_skipped {
-        cmd.arg("--allow-skipped");
-    }
-    if options.allow_lossy_metadata {
-        cmd.arg("--allow-lossy-metadata");
-    }
-    run_tool(&mut cmd)?;
+    ntfs_conversion::convert(
+        &work,
+        label,
+        Path::new(ntfs_conversion::DEFAULT_TEMP_DIR),
+        ConversionMode::Commit {
+            allow_skipped: options.allow_skipped,
+            allow_lossy_metadata: options.allow_lossy_metadata,
+            verify_data: true,
+        },
+        Some(&times),
+    )?;
     copy_image(&work, staged.path())
 }
 
@@ -564,26 +499,7 @@ fn populate_ext4(
     destination: Filesystem,
 ) -> io::Result<TimestampManifest> {
     let inodes = (count_ext4_inodes(source)? + 128).max(size / 16384);
-    let mut cmd = Command::new("mkfs.ext4");
-    cmd.args([
-        "-q",
-        "-b",
-        "4096",
-        "-I",
-        "256",
-        "-m",
-        "0",
-        "-O",
-        "ea_inode",
-        "-E",
-        "nodiscard",
-        "-N",
-    ])
-    .arg(inodes.to_string());
-    if !label.is_empty() {
-        cmd.arg("-L").arg(label);
-    }
-    run_tool(cmd.arg(image))?;
+    ext4::format(image, label, inodes, ext4::Population::MountedCopy)?;
     let mut converted = LoopMount::open(image, Filesystem::Ext4, true)?;
     fs::remove_dir(converted.path().join("lost+found"))?;
     sync_tree(source, converted.path(), TreeAttributes::BtrfsExport)?;

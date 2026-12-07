@@ -1145,6 +1145,54 @@ def races(root, binary, workers, interrupted):
                 run("umount", directory)
 
 
+def shared_ntfs_export(root, binary):
+    tree = root / "shared-ntfs-tree"
+    tree.mkdir()
+    files = {
+        "Case": b"uppercase takes the original name",
+        "case": b"lowercase gets a suffix",
+        "question?": b"reserved punctuation is translated",
+        "executable": b"POSIX modes require consent",
+    }
+    for name, data in files.items():
+        (tree / name).write_bytes(data)
+    (tree / "executable").chmod(0o755)
+
+    ext4 = root / "shared-ntfs-ext4.img"
+    make_ext4(ext4, tree, 256)
+    btrfs = root / "shared-ntfs-btrfs.img"
+    sparse_image(btrfs, 256)
+    run("mkfs.btrfs", "-q", "-K", "-r", tree, btrfs)
+
+    # The Btrfs CLI must run with no ext4-to-NTFS executable beside it.
+    standalone_dir = root / "btrfs-only-binary"
+    standalone_dir.mkdir()
+    standalone = standalone_dir / binary.name
+    shutil.copy2(binary, standalone)
+    commands = (
+        (binary.with_name("ext4-to-ntfs"), ext4, "--commit", "--verify-data"),
+        (standalone, btrfs, "--to", "ntfs", "--commit"),
+    )
+    for image, command in zip((ext4, btrfs), commands):
+        before = checksum(image)
+        expect_error(*command, message=b"non-default POSIX")
+        assert checksum(image) == before
+        expect_error(*command, "--allow-lossy-metadata", "--label", "😀" * 17,
+                     message=b"invalid ntfs volume label")
+        assert checksum(image) == before
+        report = run(*command, "--allow-lossy-metadata")
+        assert b'"case" -> "case_1"' in report
+        assert b'"question?" -> "question_"' in report
+        for original, output in (
+            ("Case", "Case"),
+            ("case", "case_1"),
+            ("question?", "question_"),
+            ("executable", "executable"),
+        ):
+            assert run("ntfscat", image, "/" + output) == files[original]
+    print("Verified shared NTFS rename and loss policy without a sibling executable", flush=True)
+
+
 def byte_named_image_paths(root, binary):
     images = root / os.fsdecode(b"images-\xff")
     images.mkdir()
@@ -1196,6 +1244,7 @@ def main():
     binary = args.binaries.resolve() / "btrfs-converter"
     with tempfile.TemporaryDirectory(prefix="btrfs-converter-test-") as name:
         root = Path(name)
+        shared_ntfs_export(root, binary)
         byte_named_image_paths(root, binary)
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)

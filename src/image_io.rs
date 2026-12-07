@@ -2,7 +2,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use rustix::fs::{linkat, renameat, renameat_with, statat, unlinkat, AtFlags, RenameFlags};
 use rustix::io::Errno;
@@ -16,6 +16,24 @@ pub fn run_tool(command: &mut Command) -> io::Result<()> {
         return Err(io::Error::other(format!("{name} failed ({status})")));
     }
     Ok(())
+}
+
+pub fn capture(command: &mut Command) -> io::Result<Output> {
+    let result = command.env("LC_ALL", "C").output().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("could not run {:?}: {err}", command.get_program()),
+        )
+    })?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "{:?} failed ({}) {}",
+            command.get_program(),
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    Ok(result)
 }
 
 pub fn absolute_filename(path: &Path) -> io::Result<PathBuf> {

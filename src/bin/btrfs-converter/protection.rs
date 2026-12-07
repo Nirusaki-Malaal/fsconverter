@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use ext4_to_ntfs::ntfs_tree::loses_posix_permissions;
+use ext4_to_ntfs::adapters::ntfs::loses_posix_permissions;
 
 use rustix::fs::{ioctl_getflags, ioctl_setflags, open, IFlags, Mode, OFlags};
 

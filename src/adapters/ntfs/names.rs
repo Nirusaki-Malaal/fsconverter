@@ -1,7 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ntfs_format::UpCaseTable;
-
 const NAME_UNITS: usize = 255;
 
 fn is_device_name(name: &str) -> bool {
@@ -72,10 +70,10 @@ fn with_suffix(name: &str, serial: u64) -> String {
 
 pub fn sanitize_dir_names(
     names: &[String],
-    upcase: &UpCaseTable,
+    fold_utf16: impl Fn(&[u16]) -> Vec<u16>,
     reserved: &HashSet<Vec<u16>>,
 ) -> (Vec<String>, Vec<(String, String)>) {
-    let folded = |name: &str| upcase.fold_utf16(&name.encode_utf16().collect::<Vec<_>>());
+    let folded = |name: &str| fold_utf16(&name.encode_utf16().collect::<Vec<_>>());
     let mut used = reserved.clone();
     let mut next_serial = HashMap::new();
     let mut output = vec![None; names.len()];
@@ -120,18 +118,16 @@ pub fn sanitize_dir_names(
 mod tests {
     use super::*;
 
-    fn upcase() -> UpCaseTable {
-        let bytes: Vec<u8> = (0..=u16::MAX)
-            .flat_map(|unit| {
-                let unit = if unit <= 127 {
+    fn upcase(name: &[u16]) -> Vec<u16> {
+        name.iter()
+            .map(|&unit| {
+                if unit <= 127 {
                     (unit as u8).to_ascii_uppercase() as u16
                 } else {
                     unit
-                };
-                unit.to_le_bytes()
+                }
             })
-            .collect();
-        UpCaseTable::from_bytes(&bytes)
+            .collect()
     }
 
     #[test]
@@ -149,7 +145,7 @@ mod tests {
             "dots. ",
         ]
         .map(str::to_owned);
-        let (got, _) = sanitize_dir_names(&names, &upcase(), &HashSet::new());
+        let (got, _) = sanitize_dir_names(&names, upcase, &HashSet::new());
         assert_eq!(
             got,
             [
@@ -170,8 +166,7 @@ mod tests {
     #[test]
     fn suffix_stays_within_utf16_limit_and_keeps_surrogates_intact() {
         let name = format!("{}.x", "🎵".repeat(126));
-        let (got, _) =
-            sanitize_dir_names(&[name.clone(), name.clone()], &upcase(), &HashSet::new());
+        let (got, _) = sanitize_dir_names(&[name.clone(), name.clone()], upcase, &HashSet::new());
         assert_eq!(got[0], name);
         assert!(got[1].ends_with("_1.x"));
         assert!(got[1].encode_utf16().count() <= NAME_UNITS);

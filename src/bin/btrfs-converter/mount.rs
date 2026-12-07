@@ -4,9 +4,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
-use ext4_to_ntfs::image_io::run_tool;
+use ext4_to_ntfs::image_io::{capture, run_tool};
 
-use super::filesystem::{capture, Filesystem};
+use ext4_to_ntfs::adapters::Filesystem;
 
 pub struct LoopMount {
     directory: tempfile::TempDir,
