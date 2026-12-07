@@ -9,7 +9,6 @@ use std::process::ExitCode;
 
 mod convert;
 mod metadata;
-mod tree;
 
 const MIB: u64 = 1024 * 1024;
 const USAGE: &str =

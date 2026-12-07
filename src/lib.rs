@@ -5,3 +5,4 @@ pub mod ext4;
 pub mod filesystem_checks;
 pub mod image_io;
 pub mod ntfs_mount;
+pub mod ntfs_tree;

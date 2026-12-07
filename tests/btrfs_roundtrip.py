@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Exercise the four Btrfs routes on disposable images with Linux loop devices."""
+
+import argparse
+from contextlib import contextmanager
+import os
+import subprocess
+import struct
+from pathlib import Path
+import tempfile
+
+from stress import (
+    checksum, expect_error, gate_tool, make_ext4, make_ntfs, run, spawn,
+    sparse_image, stop, wait_ready,
+)
+
+
+@contextmanager
+def mount(root, image, fs, writable=False):
+    root.mkdir()
+    options = ["loop", "nodev", "nosuid", "noexec", "rw" if writable else "ro"]
+    if fs == "btrfs" and not writable:
+        options.append("rescue=nologreplay")
+    run("mount", "-t", fs, "-o", ",".join(options), image, root)
+    try:
+        yield root
+    finally:
+        run("umount", root)
+
+
+def convert(bin, source, kind, *options):
+    return run(bin, source, "--to", kind, "--commit", *options)
+
+
+def assert_regular_tree(folder, count, payload):
+    assert (folder / "payload").read_bytes() == payload
+    assert (folder / "alias").stat().st_ino == (folder / "payload").stat().st_ino
+    assert len(list((folder / "bulk").iterdir())) == count
+    for entry in (folder / "bulk").iterdir():
+        index = int(entry.name)
+        assert entry.read_bytes() == index.to_bytes(4, "little")
+    with (folder / "sparse").open("rb") as image:
+        assert image.read(4) == b"head"
+        image.seek(192 * 1024**2)
+        assert image.read() == b"tail"
+    assert (folder / "sparse").stat().st_blocks < 256
+
+
+def ext4_round_trip(root, binary, count):
+    tree = root / "source-tree"
+    tree.mkdir()
+    (tree / "bulk").mkdir()
+    for index in range(count):
+        (tree / "bulk" / str(index)).write_bytes(index.to_bytes(4, "little"))
+    (tree / "payload").write_bytes(b"original")
+    os.link(tree / "payload", tree / "alias")
+    (tree / "symlink").symlink_to("payload")
+    os.setxattr(tree / "payload", "user.converter", b"persist")
+    run("setfacl", "-m", "u:12345:r--", tree / "payload")
+    with (tree / "sparse").open("wb") as file:
+        file.write(b"head")
+        file.seek(192 * 1024**2)
+        file.write(b"tail")
+
+    image = root / "linux.img"
+    make_ext4(image, tree, 512, count + 2048, copy_xattrs=True)
+    future = 2_300_000_000
+    nanos = 123_456_700
+    run("debugfs", "-w", "-R", f"set_inode_field /payload mtime @{future}", image)
+    run("debugfs", "-w", "-R", f"set_inode_field /payload mtime_extra {(nanos << 2) | 1}", image)
+    inode = image.stat().st_ino
+    before = checksum(image)
+    run(binary, image, "--to", "btrfs")
+    assert checksum(image) == before
+    convert(binary, image, "btrfs", "--label", "pipeline")
+    assert image.stat().st_ino != inode
+    with mount(root / "btrfs", image, "btrfs", writable=True) as dest:
+        assert_regular_tree(dest, count, b"original")
+        assert not (dest / "ext2_saved").exists()
+        assert (dest / "symlink").readlink() == Path("payload")
+        assert os.getxattr(dest / "payload", "user.converter") == b"persist"
+        assert b"user:12345:r--" in run("getfacl", "-n", dest / "payload")
+        assert (dest / "payload").stat().st_mtime_ns == future * 10**9 + nanos
+        path = dest / "payload"
+        path.write_bytes(b"changed while on Btrfs")
+        os.utime(path, ns=(path.stat().st_atime_ns, future * 10**9 + nanos + 100))
+
+    before = checksum(image)
+    expect_error(binary, image, "--to", "ntfs", "--commit", message=b"would omit 1 symlinks")
+    assert checksum(image) == before
+    expect_error(binary, image, "--to", "ntfs", "--commit", "--allow-skipped", message=b"non-default POSIX")
+    assert checksum(image) == before
+
+    for_ntfs = root / "to-ntfs.img"
+    run("cp", "--sparse=always", image, for_ntfs)
+    convert(binary, for_ntfs, "ntfs", "--allow-skipped", "--allow-lossy-metadata")
+    assert run("ntfscat", for_ntfs, "/payload") == b"changed while on Btrfs"
+
+    convert(binary, image, "ext4")
+    assert run("blkid", "-p", "-s", "LABEL", "-o", "value", image).strip() == b"pipeline"
+    with mount(root / "ext4", image, "ext4") as dest:
+        assert_regular_tree(dest, count, b"changed while on Btrfs")
+        assert (dest / "symlink").readlink() == Path("payload")
+        assert os.getxattr(dest / "payload", "user.converter") == b"persist"
+        assert b"user:12345:r--" in run("getfacl", "-n", dest / "payload")
+        assert (dest / "payload").stat().st_mtime_ns == future * 10**9 + nanos + 100
+    print(f"Verified Linux round trip and Btrfs-to-NTFS with {count:,} entries", flush=True)
+
+
+def ntfs_cases(root, binary):
+    image = root / "windows.img"
+    make_ntfs(image, root / "ntfs-prepare", {"lost+found": b"ordinary file", "Case": b"upper", "case": b"lower", "a:b": b"colon"})
+    convert(binary, image, "btrfs")
+    with mount(root / "windows-to-btrfs", image, "btrfs") as dest:
+        for name, expected in (("lost+found", b"ordinary file"), ("Case", b"upper"), ("case", b"lower"), ("a:b", b"colon")):
+            assert (dest / name).read_bytes() == expected
+
+    streams = root / "streams.img"
+    make_ntfs(streams, root / "streams-prepare", {"normal": b"data", "normal:extra": b"stream"}, streams=True)
+    before = checksum(streams)
+    expect_error(binary, streams, "--to", "btrfs", "--commit", message=b"alternate NTFS data streams")
+    assert checksum(streams) == before
+
+    custom = root / "native-ea.img"
+    make_ntfs(custom, root / "ea-format", {"payload": b"data"})
+    ea_mount = root / "ea-mount"
+    ea_mount.mkdir()
+    run("ntfs-3g", custom, ea_mount)
+    try:
+        name, value = b"CustomEA", b"kept"
+        length = (8 + len(name) + 1 + len(value) + 3) & ~3
+        encoded = struct.pack("<IBBH", length, 0, len(name), len(value)) + name + bytes(1) + value
+        os.setxattr(ea_mount / "payload", "system.ntfs_ea", encoded.ljust(length, bytes(1)))
+    finally:
+        run("fusermount3", "-u", ea_mount)
+    before = checksum(custom)
+    expect_error(binary, custom, "--to", "btrfs", "--commit", message=b"native NTFS extended attributes")
+    assert checksum(custom) == before
+
+    mapped = root / "mapped.img"
+    make_ntfs(mapped, root / "mapped-format", {"payload": b"data"})
+    mapping = root / "UserMapping"
+    mapping.write_text("12345:12345:S-1-5-21-314159265-589793238-462643383-1001\n")
+    owner_mount = root / "owner-mount"
+    owner_mount.mkdir()
+    run("ntfs-3g", "-o", f"permissions,usermapping={mapping}", mapped, owner_mount)
+    try:
+        regular = owner_mount / "payload"
+        os.chown(regular, 12345, 12345)
+        regular.chmod(0o750)
+    finally:
+        run("fusermount3", "-u", owner_mount)
+    convert(binary, mapped, "btrfs", "--user-mapping", mapping)
+    with mount(root / "owner-dest", mapped, "btrfs") as dest:
+        stat = (dest / "payload").stat()
+        assert (stat.st_uid, stat.st_gid, stat.st_mode & 0o777) == (12345, 12345, 0o750)
+
+    snapshot = root / "snapshot.img"
+    run("cp", "--sparse=always", image, snapshot)
+    with mount(root / "snapshot-mount", snapshot, "btrfs", writable=True) as dest:
+        run("btrfs", "subvolume", "create", dest / "child")
+    before = checksum(snapshot)
+    expect_error(binary, snapshot, "--to", "ext4", "--commit", message=b"snapshots or subvolumes")
+    assert checksum(snapshot) == before
+
+    first = root / "raid-first.img"
+    second = root / "raid-second.img"
+    for path in (first, second):
+        sparse_image(path, 256)
+    run("mkfs.btrfs", "-q", "-K", "-d", "raid1", "-m", "raid1", first, second)
+    before = checksum(first)
+    expect_error(binary, first, "--to", "ext4", "--commit", message=b"single-device")
+    assert checksum(first) == before
+    print("Verified case-sensitive NTFS extraction and refusal of streams, subvolumes, and multi-device images", flush=True)
+
+
+def publication_failures(root, binary):
+    tool = root / "sync_fault.so"
+    run("cc", "-shared", "-fPIC", Path(__file__).with_name("sync_fault.c"), "-o", tool, "-ldl")
+    for phase in ("before-rename", "after-rename"):
+        case = root / phase
+        case.mkdir()
+        tree = case / "tree"
+        tree.mkdir()
+        (tree / "payload").write_bytes(b"failure injection fixture")
+        image = case / "sync.img"
+        make_ext4(image, tree, 256)
+        before = checksum(image)
+        env = dict(os.environ, LD_PRELOAD=str(tool), CONVERTER_SYNC_PARENT=str(case), CONVERTER_SYNC_FAIL=phase)
+        result = subprocess.run([binary, image, "--to", "btrfs", "--commit"], env=env, capture_output=True, timeout=45)
+        assert result.returncode != 0, result.stdout
+        if phase == "before-rename":
+            assert b"could not sync destination directory before publication" in result.stderr, result.stderr
+            assert checksum(image) == before
+        else:
+            assert b"image published at" in result.stderr, result.stderr
+            with mount(case / "btrfs", image, "btrfs") as dest:
+                assert (dest / "payload").read_bytes() == b"failure injection fixture"
+
+    tree = root / "dirty-ext4-tree"
+    tree.mkdir()
+    dirty = root / "dirty-ext4.img"
+    make_ext4(dirty, tree, 256)
+    run("debugfs", "-w", "-R", "set_super_value state 0", dirty)
+    before = checksum(dirty)
+    expect_error(binary, dirty, "--to", "btrfs", "--commit", message=b"ext4 must be cleanly unmounted")
+    assert checksum(dirty) == before
+
+    image = root / "capacity.img"
+    make_ntfs(image, root / "capacity-prepare", {"payload": os.urandom(40 * 1024**2)})
+    before = checksum(image)
+    expect_error(binary, image, "--to", "btrfs", "--size-mib", "32", "--commit", message=b"rsync failed")
+    assert checksum(image) == before
+    print("Verified publication sync failures and out-of-space rollback", flush=True)
+
+
+def races(root, binary, workers, interrupted):
+    root.mkdir()
+    tree = root / "tree"
+    tree.mkdir()
+    (tree / "payload").write_bytes(b"race")
+    image = root / "race.img"
+    make_ext4(image, tree, 256)
+    before = checksum(image)
+    mounts = root / "mounts"
+    mounts.mkdir()
+    gate, env = gate_tool(root, "btrfs-convert", pause_after=True)
+    env["TMPDIR"] = str(mounts)
+    command = (binary, image, "--to", "btrfs", "--commit")
+    leader = spawn(*command, env=env)
+    challengers = []
+    try:
+        wait_ready(gate, 1, [leader])
+        challengers = [spawn(*command, env=env) for _ in range(workers - 1)]
+        for child in challengers:
+            _, stderr = child.communicate(timeout=20)
+            assert child.returncode != 0 and b"could not lock source" in stderr, stderr
+        assert checksum(image) == before
+        if interrupted:
+            stop([leader])
+            assert checksum(image) == before
+            run("e2fsck", "-fn", image)
+        else:
+            (gate / "release").touch()
+            _, stderr = leader.communicate(timeout=30)
+            assert leader.returncode == 0, stderr
+            assert run("blkid", "-p", "-s", "TYPE", "-o", "value", image).strip() == b"btrfs"
+    finally:
+        stop([leader, *challengers])
+        for directory in mounts.iterdir():
+            if os.path.ismount(directory):
+                run("umount", directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binaries", type=Path, required=True)
+    parser.add_argument("--files", type=int, default=3000)
+    parser.add_argument("--workers", type=int, default=16)
+    args = parser.parse_args()
+    binary = args.binaries.resolve() / "btrfs-converter"
+    with tempfile.TemporaryDirectory(prefix="btrfs-converter-test-") as name:
+        root = Path(name)
+        ext4_round_trip(root, binary, args.files)
+        ntfs_cases(root, binary)
+        publication_failures(root, binary)
+        races(root / "race", binary, args.workers, False)
+        races(root / "interrupted", binary, args.workers, True)
+        print(f"Verified {args.workers}-process contention and interruption before Btrfs publication", flush=True)
+
+
+if __name__ == "__main__":
+    main()

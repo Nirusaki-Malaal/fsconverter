@@ -11,7 +11,7 @@ cargo build --release --locked --bin ntfs-to-ext4
 
 The source must be a regular image of a single NTFS volume. Keep it offline and unchanged during conversion. The converter checks NTFS volume flags and runs `ntfsfix -n`. It uses the driver’s read-write shutdown probe on a temporary clone to detect hibernation and pending journal recovery. This can require space for another copy of the source. It then mounts the original read-only and publishes a new ext4 image after `e2fsck -fn` succeeds. If the destination exists, the command fails. Use `--size-mib` to override the default size of the source image rounded up to MiB, plus 12.5% rounded up and 64 MiB. Compressed NTFS data may need extra room after decompression. Use `--label` to supply an ext4 label of up to 16 bytes.
 
-The converter preserves the four NTFS timestamps at their original precision when ext4 can represent them. It verifies the restored timestamp fields and directory entries before publication. The converter copies the file tree exposed by ntfs-3g, including regular files, directories, hard links, and Interix-style POSIX symlinks exposed by the driver. It can preserve sparse storage. Windows ACLs and NTFS-specific metadata do not carry over. An explicit `--user-mapping FILE` lets ntfs-3g translate Windows SIDs to Linux ownership and modes for the ext4 copy. The converter rejects detected alternate data streams, native NTFS reparse points, offline placeholders, encrypted entries, special files, and names that exceed ext4’s filename limit.
+The converter preserves the four NTFS timestamps at their original precision when ext4 can represent them. It verifies the restored timestamp fields and directory entries before publication. The converter copies the file tree exposed by ntfs-3g, including regular files, directories, hard links, and Interix-style POSIX symlinks exposed by the driver. It can preserve sparse storage. Windows ACLs and NTFS-specific metadata do not carry over. An explicit `--user-mapping FILE` lets ntfs-3g translate Windows SIDs to Linux ownership and modes for the ext4 copy. The converter rejects detected alternate data streams, native NTFS extended attributes, reparse points, offline placeholders, encrypted entries, special files, and names that exceed ext4’s filename limit.
 
 ## ext4 to NTFS
 
@@ -29,6 +29,28 @@ Both tools require a local destination filesystem that supports atomic rename an
 cargo run --release --locked --bin ext4-to-ntfs -- source.ext4.img
 ```
 
+## Btrfs conversions
+
+Use the `btrfs-converter` binary on an offline regular image containing one filesystem. It detects the source format and supports these directions:
+
+| Direction | Implementation |
+| --- | --- |
+| ext4 to Btrfs | Native `btrfs-convert` on a sparse copy or reflink, with the temporary rollback subvolume removed before publication |
+| NTFS to Btrfs | Checked read-only NTFS import into a newly formatted Btrfs image |
+| Btrfs to ext4 | Copy the current Btrfs file tree into a newly formatted ext4 image |
+| Btrfs to NTFS | Verify an ext4 staging copy, then use the existing ext4-to-NTFS converter and its read-back check |
+
+```bash
+cargo build --release --locked
+./target/release/btrfs-converter volume.img --to btrfs
+sudo ./target/release/btrfs-converter volume.img --to btrfs --commit
+sudo ./target/release/btrfs-converter volume.img --to ext4 --commit
+```
+
+Each commit replaces the image at its original pathname only after source checks, a file tree comparison, destination checks, and file sync. These commands require Linux Btrfs support, loop-mount permissions, `btrfs-progs`, `rsync`, and the dependencies of the other filesystem involved. Keep enough host space for staging and any intermediate image. Use `--size-mib` for an explicit destination size and `--label` when the original label exceeds the destination format’s limits. The default invocation performs preflight without publishing.
+
+The converter checks Btrfs structure and data checksums. It refuses pending tree logs, multi-device Btrfs images, and Btrfs sources with snapshots or subvolumes. File-copy routes preserve regular data, hard links, POSIX symlinks where supported, and sparse storage. Between Linux filesystems they also copy ACLs and xattrs. Creation times, inode change times, Btrfs extent sharing, quotas, and compression layout can change on file-copy routes. Use `--user-mapping` with an NTFS source to map Windows identities to Linux ownership and modes. Btrfs to NTFS uses the same explicit loss-consent options as ext4 to NTFS.
+
 ## Stress tests
 
 Run against release binaries on a Linux system that can mount test NTFS images with FUSE. The suite needs Python 3.11 or later, the converter dependencies above, and `ntfsresize`, `ntfscat`, `mkntfs`, and `debugfs`.
@@ -44,4 +66,10 @@ The focused compatibility suite exercises timestamp conversion, Windows names, m
 
 ```bash
 python3 tests/compatibility.py --binaries target/release
+```
+
+Run the Btrfs suite with root or equivalent mount permissions. It checks four routes, metadata and sparse files, blocked conversions, contention, and write failures.
+
+```bash
+sudo python3 tests/btrfs_roundtrip.py --binaries target/release
 ```

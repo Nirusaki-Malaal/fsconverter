@@ -6,7 +6,9 @@ use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedIm
 
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
 
-use super::{input_error, metadata, tree::check_tree, Options, MIB};
+use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
+
+use super::{input_error, metadata, Options, MIB};
 
 pub fn convert(options: Options) -> io::Result<()> {
     let source = LockedSource::open(options.source.canonicalize()?, false)?;
@@ -34,7 +36,7 @@ pub fn convert(options: Options) -> io::Result<()> {
     let image = StagedImage::new(destination.clone(), ".ntfs-to-ext4-")?;
     check_ntfs_shutdown(&source, image.path())?;
     let mut source_mount = ReadOnlyMount::open(&source.path, options.user_mapping.as_deref())?;
-    let entries = check_tree(source_mount.path())?;
+    let entries = check_tree(source_mount.path(), TreeDestination::Ext4)?;
     if options.user_mapping.is_some() {
         eprintln!("Using mapped Linux ownership and modes. Windows ACLs will not be copied.");
     } else {

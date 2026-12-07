@@ -1,0 +1,342 @@
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, File, FileTimes};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+use ext4_to_ntfs::filesystem_checks::check_ntfs_shutdown;
+use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
+use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
+use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
+
+use super::filesystem::{capture, ensure_no_subvolumes, Filesystem};
+use super::mount::LoopMount;
+use super::{invalid, Options};
+
+pub fn run(options: Options) -> io::Result<()> {
+    let source = LockedSource::open(absolute_filename(&options.image)?, options.commit)?;
+    source.ensure_detached()?;
+    let origin = Filesystem::detect(&source.path)?;
+    let destination = options.destination;
+    if options.user_mapping.is_some() && origin != Filesystem::Ntfs {
+        return Err(invalid("--user-mapping requires an NTFS source image"));
+    }
+    if origin == destination || (origin != Filesystem::Btrfs && destination != Filesystem::Btrfs) {
+        return Err(invalid(
+            "one endpoint must be Btrfs and the two filesystems must differ",
+        ));
+    }
+    let label = match options.label.as_ref() {
+        Some(value) => value.clone(),
+        None => read_label(&source.path)?,
+    };
+    destination.validate_label(&label)?;
+    let size = options.size_bytes.unwrap_or(source.size());
+    if size < 32 * 1024 * 1024 || size % 4096 != 0 {
+        return Err(invalid(
+            "target size must be at least 32 MiB and aligned to 4096 bytes; use --size-mib",
+        ));
+    }
+    if origin == Filesystem::Ext4 && size < source.size() {
+        return Err(invalid(
+            "native ext4-to-Btrfs conversion cannot shrink the source geometry",
+        ));
+    }
+
+    origin.check(&source.path)?;
+    if !options.commit {
+        if origin == Filesystem::Btrfs {
+            let mut original = LoopMount::open(&source.path, origin, false)?;
+            ensure_no_subvolumes(original.path())?;
+            original.close()?;
+        }
+        source.verify_unchanged()?;
+        println!("{origin} to {destination} preflight passed. Use --commit to convert the offline image.");
+        return Ok(());
+    }
+
+    let staged = StagedImage::new(source.path.clone(), ".btrfs-converter-")?;
+    match origin {
+        Filesystem::Ext4 => native_ext4_to_btrfs(&source, &staged, size, &label)?,
+        Filesystem::Ntfs => ntfs_to_btrfs(
+            &source,
+            &staged,
+            size,
+            &label,
+            options.user_mapping.as_deref(),
+        )?,
+        Filesystem::Btrfs => btrfs_to_other(&source, &staged, size, &label, &options)?,
+    }
+    if Filesystem::detect(staged.path())? != destination {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "wrong staged filesystem type",
+        ));
+    }
+    let expected_label = if destination == Filesystem::Ntfs && label.is_empty() {
+        "NTFS"
+    } else {
+        &label
+    };
+    if read_label(staged.path())? != expected_label {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "staged volume label differs from the requested label",
+        ));
+    }
+    destination.check(staged.path())?;
+    run_tool(
+        Command::new("cp")
+            .args(["--attributes-only", "--preserve=mode,ownership,xattr", "--"])
+            .arg(&source.path)
+            .arg(staged.path()),
+    )?;
+    staged.publish(&source, true)?;
+    println!(
+        "Converted {} from {origin} to {destination}",
+        source.path.display()
+    );
+    Ok(())
+}
+
+fn read_label(path: &Path) -> io::Result<String> {
+    let output = Command::new("blkid")
+        .args(["-p", "-s", "LABEL", "-o", "value"])
+        .arg(path)
+        .output()?;
+    if !output.status.success() && output.status.code() != Some(2) {
+        return Err(io::Error::other(format!(
+            "could not read source label: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let mut label = String::from_utf8(output.stdout)
+        .map_err(|_| invalid("source label is not UTF-8; supply --label"))?;
+    if label.ends_with('\n') {
+        label.pop();
+    }
+    Ok(label)
+}
+
+fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
+    run_tool(
+        Command::new("cp")
+            .args(["--reflink=auto", "--sparse=always", "--"])
+            .arg(from)
+            .arg(to),
+    )
+}
+
+fn native_ext4_to_btrfs(
+    source: &LockedSource,
+    staged: &StagedImage,
+    size: u64,
+    label: &str,
+) -> io::Result<()> {
+    let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
+    match original.path().join("ext2_saved").symlink_metadata() {
+        Ok(_) => {
+            return Err(invalid(
+                "the source root already contains ext2_saved, reserved by btrfs-convert",
+            ))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    copy_image(&source.path, staged.path())?;
+    staged.verify_named_file()?;
+    if size > source.size() {
+        staged.file().set_len(size)?;
+        run_tool(Command::new("resize2fs").arg(staged.path()))?;
+    }
+    let mut convert = Command::new("btrfs-convert");
+    convert.arg("--no-progress");
+    if !label.is_empty() {
+        convert.arg("--label").arg(label);
+    }
+    run_tool(convert.arg(staged.path()))?;
+
+    let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
+    // The old filesystem is still available at the source pathname until publish.
+    // Remove the tool-created rollback subvolume so the result can convert back
+    // using its current files, including edits made after conversion.
+    run_tool(
+        Command::new("btrfs")
+            .args(["subvolume", "delete"])
+            .arg(converted.path().join("ext2_saved")),
+    )?;
+    run_tool(
+        Command::new("btrfs")
+            .args(["filesystem", "label"])
+            .arg(converted.path())
+            .arg(label),
+    )?;
+    let original_root = original.path().metadata()?;
+    File::open(converted.path())?.set_times(
+        FileTimes::new()
+            .set_accessed(original_root.accessed()?)
+            .set_modified(original_root.modified()?),
+    )?;
+    verify_tree(original.path(), converted.path(), true)?;
+    converted.close()?;
+    original.close()
+}
+
+fn ntfs_to_btrfs(
+    source: &LockedSource,
+    staged: &StagedImage,
+    size: u64,
+    label: &str,
+    user_mapping: Option<&Path>,
+) -> io::Result<()> {
+    check_ntfs_shutdown(source, staged.path())?;
+    let mut original = ReadOnlyMount::open(&source.path, user_mapping)?;
+    check_tree(original.path(), TreeDestination::Btrfs)?;
+    staged.file().set_len(size)?;
+    let mut mkfs = Command::new("mkfs.btrfs");
+    mkfs.args(["--quiet", "--nodiscard", "--data", "single"]);
+    if size < 1024 * 1024 * 1024 {
+        mkfs.args(["--mixed", "--metadata", "single"]);
+    } else {
+        mkfs.args(["--metadata", "dup"]);
+    }
+    if !label.is_empty() {
+        mkfs.arg("--label").arg(label);
+    }
+    run_tool(mkfs.arg(staged.path()))?;
+    let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
+    copy_tree(original.path(), converted.path(), false)?;
+    converted.close()?;
+    original.close()
+}
+
+fn btrfs_to_other(
+    source: &LockedSource,
+    staged: &StagedImage,
+    size: u64,
+    label: &str,
+    options: &Options,
+) -> io::Result<()> {
+    let mut original = LoopMount::open(&source.path, Filesystem::Btrfs, false)?;
+    ensure_no_subvolumes(original.path())?;
+    if options.destination == Filesystem::Ext4 {
+        staged.file().set_len(size)?;
+        populate_ext4(original.path(), staged.path(), size, label)?;
+        return original.close();
+    }
+
+    let work = staged
+        .path()
+        .parent()
+        .expect("staged file has parent")
+        .join("intermediate.img");
+    File::options()
+        .write(true)
+        .create_new(true)
+        .open(&work)?
+        .set_len(size)?;
+    populate_ext4(original.path(), &work, size, "")?;
+    original.close()?;
+    let converter = env::current_exe()?.with_file_name("ext4-to-ntfs");
+    let mut cmd = Command::new(converter);
+    cmd.arg(&work).args(["--commit", "--verify-data"]);
+    if !label.is_empty() {
+        cmd.arg("--label").arg(label);
+    }
+    if options.allow_skipped {
+        cmd.arg("--allow-skipped");
+    }
+    if options.allow_lossy_metadata {
+        cmd.arg("--allow-lossy-metadata");
+    }
+    run_tool(&mut cmd)?;
+    copy_image(&work, staged.path())
+}
+
+fn count_entries(root: &Path) -> io::Result<u64> {
+    let mut directories = vec![root.to_path_buf()];
+    let mut count = 1u64;
+    while let Some(directory) = directories.pop() {
+        for entry in directory.read_dir()? {
+            let entry = entry?;
+            count += 1;
+            if entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn populate_ext4(source: &Path, image: &Path, size: u64, label: &str) -> io::Result<()> {
+    let inodes = (count_entries(source)? + 128).max(size / 16384);
+    let mut cmd = Command::new("mkfs.ext4");
+    cmd.args(["-q", "-b", "4096", "-m", "0", "-E", "nodiscard", "-N"])
+        .arg(inodes.to_string());
+    if !label.is_empty() {
+        cmd.arg("-L").arg(label);
+    }
+    run_tool(cmd.arg(image))?;
+    let mut converted = LoopMount::open(image, Filesystem::Ext4, true)?;
+    fs::remove_dir(converted.path().join("lost+found"))?;
+    copy_tree(source, converted.path(), true)?;
+    converted.close()
+}
+
+fn trailing_slash(path: &Path) -> OsString {
+    let mut str = path.as_os_str().to_os_string();
+    str.push("/");
+    str
+}
+
+fn rsync_command(posix_attrs: bool) -> Command {
+    let mut cmd = Command::new("rsync");
+    cmd.args([
+        "-aHS",
+        "--numeric-ids",
+        "--atimes",
+        "--open-noatime",
+        "--modify-window=-1",
+    ]);
+    if posix_attrs {
+        cmd.args(["-A", "-X"]);
+    }
+    cmd
+}
+
+fn copy_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {
+    run_tool(
+        rsync_command(posix_attrs)
+            .arg("--")
+            .arg(trailing_slash(source))
+            .arg(trailing_slash(destination)),
+    )?;
+    verify_tree(source, destination, posix_attrs)
+}
+
+fn verify_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {
+    let result = capture(
+        rsync_command(posix_attrs)
+            .args([
+                "--dry-run",
+                "--checksum",
+                "--delete",
+                "--itemize-changes",
+                "--",
+            ])
+            .arg(trailing_slash(source))
+            .arg(trailing_slash(destination)),
+    )?;
+    if !result.stdout.is_empty() {
+        let differences = String::from_utf8_lossy(&result.stdout);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "staged filesystem differs from source: {}",
+                differences.lines().take(8).collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}

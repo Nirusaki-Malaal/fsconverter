@@ -17,7 +17,8 @@ int fsync(int fd)
 
     if (!parent_path || !phase ||
         (strcmp(program_invocation_short_name, "ext4-to-ntfs") &&
-         strcmp(program_invocation_short_name, "ntfs-to-ext4")) ||
+         strcmp(program_invocation_short_name, "ntfs-to-ext4") &&
+         strcmp(program_invocation_short_name, "btrfs-converter")) ||
         fstat(fd, &actual) || stat(parent_path, &parent) ||
         actual.st_dev != parent.st_dev || actual.st_ino != parent.st_ino)
         return real_fsync(fd);
