@@ -6,4 +6,5 @@ pub mod checks;
 pub mod inode_pairs;
 pub mod io;
 pub mod partition_journal;
+pub mod partition_snapshot;
 pub mod partition_transaction;

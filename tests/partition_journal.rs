@@ -59,19 +59,17 @@ fn status(path: &Path) -> String {
     .unwrap()
 }
 
-#[test]
-#[ignore = "requires Linux loop devices and sfdisk"]
-fn journal_phases_survive_reopening_a_gpt_partition() {
+fn gpt_fixture(partition_mib: u64) -> (tempfile::TempDir, PathBuf, LoopDevice, PathBuf) {
     let fixture = tempfile::tempdir().unwrap();
     let disk = fixture.path().join("disk.img");
-    File::create(&disk).unwrap().set_len(32 * MIB).unwrap();
+    File::create(&disk)
+        .unwrap()
+        .set_len((partition_mib + 16) * MIB)
+        .unwrap();
     let description = fixture.path().join("gpt.txt");
     std::fs::write(
         &description,
-        concat!(
-            "label: gpt\n",
-            "start=2048, size=32768, type=linux, uuid=11111111-1111-1111-1111-111111111111\n"
-        ),
+        format!("label: gpt\nstart=2048, size={}, type=linux, uuid=11111111-1111-1111-1111-111111111111\n", partition_mib * MIB / 512),
     )
     .unwrap();
     checked(
@@ -94,6 +92,13 @@ fn journal_phases_survive_reopening_a_gpt_partition() {
         assert!(Instant::now() < deadline, "loop partition was not created");
         thread::sleep(Duration::from_millis(10));
     }
+    (fixture, disk, device, partition)
+}
+
+#[test]
+#[ignore = "requires Linux loop devices and sfdisk"]
+fn journal_phases_survive_reopening_a_gpt_partition() {
+    let (_fixture, disk, device, partition) = gpt_fixture(16);
     let table_before = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
 
     assert!(status(&partition).contains("No conversion journal"));
@@ -219,5 +224,116 @@ fn journal_phases_survive_reopening_a_gpt_partition() {
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table_before
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
+fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
+    use ext4_to_ntfs::image::partition_snapshot::DeviceSnapshot;
+    use ext4_to_ntfs::image::partition_transaction::{convert, recover, RecoveryOutcome};
+    use std::cell::Cell;
+
+    let (fixture, disk, _loop, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let payload = b"recover direct partition payload";
+    std::fs::write(tree.join("payload"), payload).unwrap();
+    checked(
+        Command::new("mkfs.ext4")
+            .args(["-q", "-b", "4096", "-d"])
+            .arg(tree)
+            .arg(&partition)
+            .arg("32768"),
+    );
+
+    let block = open(&partition);
+    let partition_id = [0x11; 16];
+    let mut operation_id = [0xa7; 16];
+    operation_id[..4].copy_from_slice(&std::process::id().to_le_bytes());
+    let tx = Transaction {
+        partition_id,
+        operation_id,
+        layout: Layout::new(
+            256 * MIB,
+            read_ext4_layout(&block).unwrap().filesystem_bytes,
+        )
+        .unwrap(),
+        source: Filesystem::Ext4,
+        destination: Filesystem::Btrfs,
+    };
+    let journal = Journal::new(&block, 256 * MIB, partition_id).unwrap();
+    let interrupted_stage = Cell::new(true);
+    let interrupted_verify = Cell::new(true);
+    let restore = fixture.path().join("restored");
+    std::fs::create_dir(&restore).unwrap();
+    let stage = |source: &Path, target: &Path| {
+        Filesystem::Ext4.check(source)?;
+        checked(
+            Command::new("btrfs-convert")
+                .arg("--no-progress")
+                .arg(target),
+        );
+        Filesystem::Btrfs.check(target)?;
+        if interrupted_stage.replace(false) {
+            return Err(io::Error::other("test stopped before merge intent"));
+        }
+        Ok(())
+    };
+    let verify = |target: &Path| {
+        Filesystem::Btrfs.check(target)?;
+        if interrupted_verify.replace(false) {
+            return Err(io::Error::other(
+                "test stopped before verification completed",
+            ));
+        }
+        checked(
+            Command::new("btrfs")
+                .args(["restore"])
+                .arg(target)
+                .arg(&restore),
+        );
+        assert_eq!(std::fs::read(restore.join("payload"))?, payload);
+        Ok(())
+    };
+    let mut backend = DeviceSnapshot::claim(&block, tx, stage, verify).unwrap();
+    let error = convert(&journal, &mut backend, tx).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("test stopped before merge intent"),
+        "{error}"
+    );
+    backend.close().unwrap();
+    assert!(status(&partition).contains("Interrupted staging"));
+    Filesystem::Ext4.check(&partition).unwrap();
+
+    let mut backend = DeviceSnapshot::claim(&block, tx, stage, verify).unwrap();
+    assert_eq!(
+        recover(&journal, &mut backend).unwrap(),
+        RecoveryOutcome::StagingDiscarded
+    );
+    let error = convert(&journal, &mut backend, tx).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("test stopped before verification completed"),
+        "{error}"
+    );
+    backend.close().unwrap();
+    assert!(status(&partition).contains("The merge must resume"));
+
+    let mut backend = DeviceSnapshot::claim(&block, tx, stage, verify).unwrap();
+    assert_eq!(
+        recover(&journal, &mut backend).unwrap(),
+        RecoveryOutcome::MergeCompleted
+    );
+    backend.close().unwrap();
+    assert_eq!(journal.inspect().unwrap(), Recovery::Complete(tx));
+    Filesystem::Btrfs.check(&partition).unwrap();
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
     );
 }
