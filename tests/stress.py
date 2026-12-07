@@ -174,6 +174,30 @@ def external_changes(root, forward, reverse, ext4, ntfs):
     print("Rejected stale publication after external source replacements", flush=True)
 
 
+def moved_destination_directory(root, reverse, ntfs):
+    root.mkdir()
+    destination_dir = root / "destination"
+    destination_dir.mkdir()
+    destination = destination_dir / "output.img"
+    gate, env = gate_tool(root, "e2fsck", pause_after=True)
+    child = spawn(reverse, ntfs, destination, env=env)
+    before = checksum(ntfs)
+    try:
+        wait_ready(gate, 1, [child])
+        moved = root / "moved"
+        destination_dir.rename(moved)
+        destination_dir.mkdir()
+        staging, = moved.iterdir()
+        staging.rename(destination_dir / staging.name)
+        (gate / "release").touch()
+        _, err = child.communicate(timeout=30)
+        assert child.returncode != 0 and b"destination directory changed" in err, err
+        assert not destination.exists() and not (moved / destination.name).exists()
+        assert checksum(ntfs) == before
+    finally:
+        stop([child])
+    print("Rejected publication after the destination directory was replaced", flush=True)
+
 def interrupted(root, forward, reverse, ext4, ntfs, repeats):
     root.mkdir()
     for index in range(repeats):
@@ -404,6 +428,7 @@ def main():
             race_reverse(root / f"reverse-race-{round_number}", reverse, ntfs, args.workers)
         print(f"Passed {args.rounds} races in each direction with {args.workers} processes per race", flush=True)
         external_changes(root / "external-changes", forward, reverse, ext4, ntfs)
+        moved_destination_directory(root / "moved-destination", reverse, ntfs)
         interrupted(root / "interruptions", forward, reverse, ext4, ntfs, args.interruptions)
         unsupported_names(root / "edge-cases", forward, reverse, ntfs)
         capacity_and_mount_interruption(root / "capacity", reverse)

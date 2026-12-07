@@ -4,6 +4,9 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rustix::fs::{linkat, renameat, renameat_with, statat, unlinkat, AtFlags, RenameFlags};
+use rustix::io::Errno;
+
 pub fn run_tool(command: &mut Command) -> io::Result<()> {
     let name = command.get_program().to_string_lossy().into_owned();
     let status = command
@@ -164,6 +167,23 @@ impl StagedImage {
         self.image.path()
     }
 
+    fn verify_destination_parent(&self) -> io::Result<()> {
+        let path = self.destination.parent().expect("absolute image path");
+        let named = path.metadata().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("destination directory changed: {}", path.display()),
+            )
+        })?;
+        if !same_inode(&self.parent.metadata()?, &named) {
+            return Err(io::Error::other(format!(
+                "destination directory changed: {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn verify_named_file(&self) -> io::Result<()> {
         if same_inode(&self.file().metadata()?, &self.path().symlink_metadata()?) {
             Ok(())
@@ -174,7 +194,51 @@ impl StagedImage {
         }
     }
 
-    pub fn publish(self, source: &LockedSource, replace_source: bool) -> io::Result<()> {
+    fn rename_staged(&mut self, staging_dir: &File, replace_source: bool) -> io::Result<()> {
+        let staged_name = self.path().file_name().expect("staged image name");
+        let destination_name = self
+            .destination
+            .file_name()
+            .expect("destination image name");
+        let staged = statat(staging_dir, staged_name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let expected = self.file().metadata()?;
+        if (staged.st_dev, staged.st_ino) != (expected.dev(), expected.ino()) {
+            return Err(io::Error::other(
+                "staged directory entry no longer matches its file descriptor",
+            ));
+        }
+        let renamed = if replace_source {
+            renameat(staging_dir, staged_name, &self.parent, destination_name)?;
+            true
+        } else {
+            match renameat_with(
+                staging_dir,
+                staged_name,
+                &self.parent,
+                destination_name,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => true,
+                Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+                    linkat(
+                        staging_dir,
+                        staged_name,
+                        &self.parent,
+                        destination_name,
+                        AtFlags::empty(),
+                    )?;
+                    unlinkat(staging_dir, staged_name, AtFlags::empty()).is_ok()
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        if renamed {
+            self.image.disable_cleanup(true);
+        }
+        Ok(())
+    }
+
+    pub fn publish(mut self, source: &LockedSource, replace_source: bool) -> io::Result<()> {
         self.verify_named_file()?;
         self.file().sync_all().map_err(|err| {
             io::Error::new(
@@ -196,31 +260,28 @@ impl StagedImage {
         })?;
         source.verify_unchanged()?;
         source.ensure_detached()?;
+        // The directory synced above must still own the destination name.
+        self.verify_destination_parent()?;
+        self.verify_named_file()?;
 
-        let Self {
-            image,
-            directory: _directory,
-            destination,
-            parent,
-        } = self;
-        let result = if replace_source {
-            image.persist(&destination)
-        } else {
-            image.persist_noclobber(&destination)
-        };
-        result.map_err(|err| err.error)?;
-        parent.sync_all().map_err(|err| {
+        self.rename_staged(&staging_dir, replace_source)?;
+        self.parent.sync_all().map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!(
                     "image published at {}, but directory sync failed: {err}",
-                    destination.display()
+                    self.destination.display()
                 ),
             )
         })?;
         staging_dir.sync_all().map_err(|err| {
             io::Error::new(err.kind(), format!("image published and destination synced, but staging directory sync failed: {err}"))
         })?;
-        Ok(())
+        self.verify_destination_parent().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("image published in the original directory, but {err}"),
+            )
+        })
     }
 }
