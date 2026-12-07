@@ -72,6 +72,7 @@ pub(super) struct PosixMetadata {
     pub(super) uid: u32,
     pub(super) gid: u32,
     pub(super) xattrs: bool,
+    pub(super) write_protected: bool,
 }
 
 pub(super) fn read_posix_metadata(raw: &[u8]) -> io::Result<PosixMetadata> {
@@ -82,6 +83,8 @@ pub(super) fn read_posix_metadata(raw: &[u8]) -> io::Result<PosixMetadata> {
         uid: u32::from(u16_le(raw, 0x02)) | (u32::from(u16_le(raw, 0x78)) << 16),
         gid: u32::from(u16_le(raw, 0x18)) | (u32::from(u16_le(raw, 0x7a)) << 16),
         xattrs: external || has_inline_xattr(raw, end)?,
+        // EXT4_IMMUTABLE_FL and EXT4_APPEND_FL have no equivalent in this NTFS writer.
+        write_protected: u32_le(raw, 0x20) & (0x10 | 0x20) != 0,
     })
 }
 

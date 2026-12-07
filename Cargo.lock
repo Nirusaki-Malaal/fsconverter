@@ -28,6 +28,7 @@ dependencies = [
 name = "ext4-to-ntfs"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tempfile",
  "xattr",
 ]

@@ -11,5 +11,6 @@ opt-level = 3
 lto = true
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 xattr = "1"

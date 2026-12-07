@@ -242,7 +242,7 @@ fn convert_image(
     }
     if scan.metadata_loss > 0 {
         let message = format!(
-            "{} inodes have extended attributes or non-default POSIX ownership or modes",
+            "{} inodes have extended attributes or non-default POSIX ownership, modes, or inode protection flags",
             scan.metadata_loss
         );
         if matches!(

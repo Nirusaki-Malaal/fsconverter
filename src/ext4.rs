@@ -996,42 +996,19 @@ impl<'a> Ext4Reader<'a> {
             );
         }
 
-        // Remove empty lost+found from root if present
-        if let Some(root) = nodes.get(&EXT4_ROOT_INO).cloned() {
-            if let FsNodeKind::Dir { children } = root.kind {
-                let mut filtered = Vec::with_capacity(children.len());
-                for (name, cino) in children {
-                    if name == "lost+found" {
-                        if let Some(FsNode {
-                            kind:
-                                FsNodeKind::Dir {
-                                    children: lf_children,
-                                },
-                            metadata,
-                            ..
-                        }) = nodes.get(&cino)
-                        {
-                            if lf_children.is_empty()
-                                && metadata.mode == 0o700
-                                && metadata.uid == 0
-                                && metadata.gid == 0
-                                && !metadata.xattrs
-                            {
-                                nodes.remove(&cino);
-                                continue;
-                            }
-                        }
-                    }
-                    // Also skip children whose inodes were special files (fifos/sockets/devs)
-                    if nodes.contains_key(&cino) {
-                        filtered.push((name, cino));
-                    }
-                }
-                if let Some(r) = nodes.get_mut(&EXT4_ROOT_INO) {
-                    r.kind = FsNodeKind::Dir { children: filtered };
-                }
+        // Retain lost+found like any other directory. Its conventional mode
+        // of 0700 is a formatter default in addition to ordinary mode 0755.
+        let recovery_inode = match nodes.get(&EXT4_ROOT_INO).map(|node| &node.kind) {
+            Some(FsNodeKind::Dir { children }) => children
+                .iter()
+                .find_map(|(name, inode)| (name == "lost+found").then_some(*inode)),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ext4 root directory",
+                ))
             }
-        }
+        };
 
         // Record backup superblock block numbers for post-commit scrubbing
         let mut backup_superblocks = Vec::new();
@@ -1046,15 +1023,22 @@ impl<'a> Ext4Reader<'a> {
         }
 
         let metadata_loss = nodes
-            .values()
-            .filter(|node| {
+            .iter()
+            .filter(|&(&inode, node)| {
                 let expected_mode = match node.kind {
                     FsNodeKind::Dir { .. } => 0o755,
                     FsNodeKind::File { .. } => 0o644,
                     FsNodeKind::Symlink => return false,
                 };
                 let meta = node.metadata;
-                meta.mode != expected_mode || meta.uid != 0 || meta.gid != 0 || meta.xattrs
+                let recovery_mode = Some(inode) == recovery_inode
+                    && matches!(node.kind, FsNodeKind::Dir { .. })
+                    && meta.mode == 0o700;
+                (meta.mode != expected_mode && !recovery_mode)
+                    || meta.uid != 0
+                    || meta.gid != 0
+                    || meta.xattrs
+                    || meta.write_protected
             })
             .count();
 

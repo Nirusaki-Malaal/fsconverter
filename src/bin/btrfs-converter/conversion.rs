@@ -281,6 +281,7 @@ fn populate_ext4(source: &Path, image: &Path, size: u64, label: &str) -> io::Res
     let mut converted = LoopMount::open(image, Filesystem::Ext4, true)?;
     fs::remove_dir(converted.path().join("lost+found"))?;
     copy_tree(source, converted.path(), true)?;
+    super::protection::preserve(source, converted.path())?;
     converted.close()
 }
 

@@ -3,6 +3,7 @@
 mod conversion;
 mod filesystem;
 mod mount;
+mod protection;
 
 use std::env;
 use std::ffi::OsString;

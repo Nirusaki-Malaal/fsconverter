@@ -174,6 +174,36 @@ def ntfs_cases(root, binary):
     print("Verified case-sensitive NTFS extraction and refusal of streams, subvolumes, and multi-device images", flush=True)
 
 
+def preserve_protection_and_empty_directory(root, binary):
+    tree = root / "protection-tree"
+    tree.mkdir()
+    (tree / "lost+found").mkdir(mode=0o700)
+    (tree / "immutable").write_bytes(b"keep this protection")
+    (tree / "append-only").write_bytes(b"allow only appends")
+    image = root / "protection.img"
+    sparse_image(image, 256)
+    run("mkfs.btrfs", "-q", "-K", "-r", tree, image)
+    with mount(root / "protection-source", image, "btrfs", writable=True) as dest:
+        run("chattr", "+i", dest / "immutable")
+        run("chattr", "+a", dest / "append-only")
+
+    for_ntfs = root / "protection-to-ntfs.img"
+    run("cp", "--sparse=always", image, for_ntfs)
+    before = checksum(for_ntfs)
+    expect_error(binary, for_ntfs, "--to", "ntfs", "--commit", message=b"inode protection flags")
+    assert checksum(for_ntfs) == before
+    convert(binary, for_ntfs, "ntfs", "--allow-lossy-metadata")
+    assert b"lost+found" in run("ntfsls", for_ntfs).splitlines()
+
+    convert(binary, image, "ext4")
+    with mount(root / "protection-destination", image, "ext4") as dest:
+        assert b"i" in run("lsattr", "-d", dest / "immutable").split()[0]
+        assert b"a" in run("lsattr", "-d", dest / "append-only").split()[0]
+        assert (dest / "lost+found").is_dir()
+        assert not list((dest / "lost+found").iterdir())
+    print("Verified inode protection and intentional empty lost+found preservation", flush=True)
+
+
 def publication_failures(root, binary):
     tool = root / "sync_fault.so"
     run("cc", "-shared", "-fPIC", Path(__file__).with_name("sync_fault.c"), "-o", tool, "-ldl")
@@ -263,6 +293,7 @@ def main():
         root = Path(name)
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)
+        preserve_protection_and_empty_directory(root, binary)
         publication_failures(root, binary)
         races(root / "race", binary, args.workers, False)
         races(root / "interrupted", binary, args.workers, True)
