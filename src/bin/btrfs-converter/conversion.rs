@@ -400,9 +400,44 @@ fn format_btrfs(image: &Path, size: u64, label: &str, nodesize: Option<usize>) -
 fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
     ensure_no_subvolumes(source)?;
     let to_ntfs = options.destination == Filesystem::Ntfs;
+    if to_ntfs {
+        check_ntfs_export_entries(source, options.allow_skipped)?;
+    }
     super::protection::check_btrfs_flags(source, to_ntfs, options.allow_lossy_metadata)?;
     if to_ntfs && !options.allow_lossy_metadata {
         super::reservations::transfer(source, None)?;
+    }
+    Ok(())
+}
+
+fn check_ntfs_export_entries(root: &Path, allow_skipped: bool) -> io::Result<()> {
+    let mut skipped_links = 0;
+    let mut skipped_special = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in dir.read_dir()? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_none() {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+                return Err(invalid(format!(
+                    "NTFS export filename is not valid UTF-8: {relative:?}"
+                )));
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_symlink() {
+                skipped_links += 1;
+            } else if !kind.is_file() {
+                skipped_special += 1;
+            }
+        }
+    }
+    if !allow_skipped && (skipped_links > 0 || skipped_special > 0) {
+        return Err(invalid(format!(
+            "conversion would omit {skipped_links} symlinks and {skipped_special} special files. Pass --allow-skipped to permit this"
+        )));
     }
     Ok(())
 }

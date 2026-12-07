@@ -94,7 +94,8 @@ def ext4_round_trip(root, binary, count):
         os.utime(path, ns=(path.stat().st_atime_ns, future * 10**9 + nanos + 100))
 
     before = checksum(image)
-    expect_error(binary, image, "--to", "ntfs", "--commit", message=b"would omit 1 symlinks")
+    for flags in ((), ("--commit",)):
+        expect_error(binary, image, "--to", "ntfs", *flags, message=b"would omit 1 symlinks")
     assert checksum(image) == before
     expect_error(binary, image, "--to", "ntfs", "--commit", "--allow-skipped", message=b"non-default POSIX")
     assert checksum(image) == before
@@ -360,7 +361,9 @@ def metadata_behavior(root, binary):
     for kind in ("ext4", "ntfs"):
         before = checksum(btrfs)
         for flags in ((), ("--commit",)):
-            expect_error(binary, btrfs, "--to", kind, *flags, message=b"no-copy-on-write flag")
+            skip_consent = ("--allow-skipped",) if kind == "ntfs" else ()
+            expect_error(binary, btrfs, "--to", kind, *skip_consent, *flags,
+                         message=b"no-copy-on-write flag")
         assert checksum(btrfs) == before
     ntfs = root / "flags-ntfs.img"
     run("cp", "--sparse=always", btrfs, ntfs)
@@ -827,6 +830,60 @@ def preserve_preallocation(root, binary, source_kind, destination_kind):
     print(f"Verified {source_kind} to {destination_kind} preallocation and {source_kind} to NTFS loss consent", flush=True)
 
 
+def ntfs_filename_boundaries(root, binary):
+    payload = b"filename boundary"
+    data_file = root / "filename-payload"
+    data_file.write_bytes(payload)
+    names = ("é" * 127 + "a", "😀" * 63 + "abc", "line\nbreak", "trailing. ", ".dot")
+    for oversized in (False, True):
+        base = root / f"ntfs-names-{oversized}.img"
+        make_ntfs(base, root / f"ntfs-names-src-{oversized}", {"ordinary": payload})
+        for name in names:
+            run("ntfscp", base, data_file, "/" + name)
+        if oversized:
+            run("ntfscp", base, data_file, "/😀" + "é" * 126)
+        before = checksum(base)
+        for kind in ("ext4", "btrfs"):
+            target = root / f"ntfs-names-{oversized}-{kind}.img"
+            if kind == "ext4":
+                cmd = (binary.with_name("ntfs-to-ext4"), "--verify-data", base, target)
+            else:
+                run("cp", "--sparse=always", base, target)
+                cmd = (binary, target, "--to", "btrfs", "--allow-lossy-metadata")
+            if oversized:
+                if kind == "btrfs":
+                    expect_error(*cmd, message=b"filename exceeds the Btrfs limit of 255 bytes")
+                    cmd += ("--commit",)
+                filesystem = "Btrfs" if kind == "btrfs" else "ext4"
+                expect_error(*cmd, message=f"filename exceeds the {filesystem} limit of 255 bytes".encode())
+                if kind == "btrfs":
+                    assert checksum(target) == before
+                else:
+                    assert not target.exists()
+            else:
+                run(*cmd, *(("--commit",) if kind == "btrfs" else ()))
+                with mount(root / f"ntfs-names-dst-{kind}", target, kind) as dest:
+                    for name in names:
+                        assert (dest / name).read_bytes() == payload
+        assert checksum(base) == before
+
+    image = root / "non-utf8-btrfs.img"
+    sparse_image(image, 256)
+    run("mkfs.btrfs", "-q", "-K", image)
+    name = os.fsdecode(b"non-utf8-\xff")
+    with mount(root / "non-utf8-src", image, "btrfs", writable=True) as src:
+        (src / name).write_bytes(payload)
+    before = checksum(image)
+    for flags in ((), ("--commit",)):
+        expect_error(binary, image, "--to", "ntfs", *flags,
+                     message=b"NTFS export filename is not valid UTF-8")
+    assert checksum(image) == before
+    convert(binary, image, "ext4")
+    with mount(root / "non-utf8-dst", image, "ext4") as dest:
+        assert (dest / name).read_bytes() == payload
+    print("Verified filename byte limits and non-UTF-8 name handling", flush=True)
+
+
 def verify_staged_link_identity(root, binary):
     source = root / "link-identity.img"
     sparse_image(source, 256)
@@ -994,6 +1051,7 @@ def main():
         ext4_copy_only_layouts(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
+        ntfs_filename_boundaries(root, binary)
         verify_staged_link_identity(root, binary)
         publication_failures(root, binary)
         races(root / "race", binary, args.workers, False)

@@ -83,9 +83,10 @@ pub fn check_tree(root: &Path, destination: TreeDestination) -> io::Result<u64> 
             for entry in fs::read_dir(&path)? {
                 let entry = entry?;
                 if entry.file_name().as_bytes().len() > 255 {
+                    let path = entry.path();
+                    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
                     return Err(input_error(format!(
-                        "filename exceeds the {filesystem} limit of 255 bytes: {}",
-                        entry.path().display()
+                        "filename exceeds the {filesystem} limit of 255 bytes: {relative:?}"
                     )));
                 }
                 pending.push(entry.path());
