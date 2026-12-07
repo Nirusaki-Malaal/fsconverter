@@ -1,15 +1,18 @@
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
-use ext4_to_ntfs::ext4::{BLOCK_SIZE, EXT4_FEATURE_INCOMPAT_EA_INODE};
+use ext4_to_ntfs::ext4::{
+    BLOCK_SIZE, EXT4_FEATURE_INCOMPAT_EA_INODE, EXT4_FEATURE_INCOMPAT_INLINE_DATA,
+    EXT4_FEATURE_RO_COMPAT_BIGALLOC,
+};
 use ext4_to_ntfs::filesystem_checks::{
-    check_ext4, check_ntfs_shutdown, ext4_quota_features, read_ext4_feature_flags, read_label,
+    check_ext4, check_ntfs_shutdown, ext4_quota_features, read_ext4_layout, read_label, Ext4Layout,
     EXT4_RO_COMPAT_QUOTA,
 };
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
@@ -19,6 +22,11 @@ use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
 use super::filesystem::{capture, ensure_no_subvolumes, has_btrfs_quotas, Filesystem};
 use super::mount::LoopMount;
 use super::{invalid, Options};
+
+const DEFAULT_BTRFS_NODE_SIZE: usize = 16 * 1024;
+// Native conversion needs room for initial chunks alongside the ext4 image.
+const MIN_NATIVE_IMAGE_BYTES: u64 = 112 * 1024 * 1024;
+const MIN_SEPARATE_BTRFS_GROUPS_BYTES: u64 = 45 * 1024 * 1024;
 
 pub fn run(options: Options) -> io::Result<()> {
     let source = LockedSource::open(absolute_filename(&options.image)?, options.commit)?;
@@ -44,24 +52,16 @@ pub fn run(options: Options) -> io::Result<()> {
             "target size must be at least 32 MiB and aligned to 4096 bytes; use --size-mib",
         ));
     }
-    if origin == Filesystem::Ext4 && size < source.size() {
-        return Err(invalid(
-            "native ext4-to-Btrfs conversion cannot shrink the source geometry",
-        ));
-    }
-
     origin.check(&source.path)?;
-    if origin == Filesystem::Ext4 {
-        if let Some(features) = ext4_quota_features(read_ext4_feature_flags(&source.file)?.1) {
-            let message = format!("{features} cannot be retained on Btrfs");
-            if !options.allow_lossy_metadata {
-                return Err(invalid(format!(
-                    "{message}. Pass --allow-lossy-metadata to proceed"
-                )));
-            }
-            eprintln!("WARNING: {message}");
-        }
-    }
+    let ext4_plan = if origin == Filesystem::Ext4 {
+        Some(plan_ext4_to_btrfs(
+            &source,
+            size,
+            options.allow_lossy_metadata,
+        )?)
+    } else {
+        None
+    };
     if origin == Filesystem::Btrfs && has_btrfs_quotas(&source.path)? {
         let message = "Btrfs quota configuration and limits cannot be retained";
         if !options.allow_lossy_metadata {
@@ -73,11 +73,7 @@ pub fn run(options: Options) -> io::Result<()> {
     }
     if !options.commit {
         match origin {
-            Filesystem::Ext4 => {
-                let mut original = LoopMount::open(&source.path, origin, false)?;
-                check_ext4_tree(original.path(), options.allow_lossy_metadata)?;
-                original.close()?;
-            }
+            Filesystem::Ext4 => {}
             Filesystem::Ntfs => {
                 let mut original = checked_ntfs_import(&source, &source.path, &options)?;
                 original.close()?;
@@ -95,9 +91,13 @@ pub fn run(options: Options) -> io::Result<()> {
 
     let staged = StagedImage::new(source.path.clone(), ".btrfs-converter-")?;
     match origin {
-        Filesystem::Ext4 => {
-            native_ext4_to_btrfs(&source, &staged, size, &label, options.allow_lossy_metadata)?
-        }
+        Filesystem::Ext4 => ext4_to_btrfs(
+            &source,
+            &staged,
+            size,
+            &label,
+            ext4_plan.expect("ext4 source was planned"),
+        )?,
         Filesystem::Ntfs => ntfs_to_btrfs(&source, &staged, size, &label, &options)?,
         Filesystem::Btrfs => btrfs_to_other(&source, &staged, size, &label, &options)?,
     }
@@ -142,37 +142,134 @@ fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
     )
 }
 
-fn check_ext4_tree(root: &Path, allow_loss: bool) -> io::Result<()> {
-    match root.join("ext2_saved").symlink_metadata() {
-        Ok(_) => {
-            return Err(invalid(
-                "the source root already contains ext2_saved, reserved by btrfs-convert",
-            ))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    super::protection::check_ext4_flags(root, allow_loss)
+struct Ext4Plan {
+    layout: Ext4Layout,
+    nodesize: usize,
+    native: bool,
 }
 
-fn native_ext4_to_btrfs(
+fn plan_ext4_to_btrfs(source: &LockedSource, size: u64, allow_loss: bool) -> io::Result<Ext4Plan> {
+    let layout = read_ext4_layout(&source.file)?;
+    let copy_reason = if layout.block_size < BLOCK_SIZE {
+        Some("ext4 block size below 4096 bytes requires a staged file copy")
+    } else if layout.incompat & EXT4_FEATURE_INCOMPAT_INLINE_DATA != 0 {
+        Some("ext4 inline_data requires a staged file copy")
+    } else if layout.ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC != 0 {
+        Some("ext4 bigalloc requires a staged file copy")
+    } else if size < MIN_NATIVE_IMAGE_BYTES {
+        Some("Btrfs targets below 112 MiB use a staged file copy. Use --size-mib 112 or larger for native conversion")
+    } else {
+        None
+    };
+    let mut plan = Ext4Plan {
+        nodesize: DEFAULT_BTRFS_NODE_SIZE.max(layout.block_size as usize),
+        native: copy_reason.is_none(),
+        layout,
+    };
+    if plan.native && size < source.size() {
+        return Err(invalid(
+            "native ext4-to-Btrfs conversion cannot shrink the source geometry",
+        ));
+    }
+    if let Some(features) = ext4_quota_features(plan.layout.ro_compat) {
+        confirm_btrfs_loss(
+            &format!("{features} cannot be retained on Btrfs"),
+            allow_loss,
+        )?;
+    }
+
+    let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
+    super::protection::check_ext4_flags(original.path(), allow_loss)?;
+    if let Some(reason) = copy_reason {
+        confirm_btrfs_loss(
+            &format!("{reason}. The copy assigns new creation and inode change times"),
+            allow_loss,
+        )?;
+        super::reservations::check_alignment(original.path(), BLOCK_SIZE)?;
+        let minimum = if size < 1024 * 1024 * 1024 {
+            BLOCK_SIZE as usize
+        } else {
+            DEFAULT_BTRFS_NODE_SIZE
+        };
+        plan.nodesize = super::xattr_geometry::required_nodesize(original.path(), minimum)?;
+        if plan.nodesize > BLOCK_SIZE as usize && size < MIN_SEPARATE_BTRFS_GROUPS_BYTES {
+            return Err(invalid(
+                "extended attributes require larger Btrfs nodes and separate block groups. Supply --size-mib 45 or larger",
+            ));
+        }
+    } else {
+        check_native_recovery_name(original.path())?;
+        if plan.layout.incompat & EXT4_FEATURE_INCOMPAT_EA_INODE != 0 {
+            plan.nodesize =
+                super::xattr_geometry::required_nodesize(original.path(), plan.nodesize)?;
+        }
+    }
+    original.close()?;
+    Ok(plan)
+}
+
+fn confirm_btrfs_loss(message: &str, allowed: bool) -> io::Result<()> {
+    if !allowed {
+        return Err(invalid(format!(
+            "{message}. Pass --allow-lossy-metadata to proceed"
+        )));
+    }
+    eprintln!("WARNING: {message}");
+    Ok(())
+}
+
+fn check_native_recovery_name(root: &Path) -> io::Result<()> {
+    match root.join("ext2_saved").symlink_metadata() {
+        Ok(_) => Err(invalid(
+            "the source root already contains ext2_saved, reserved by btrfs-convert",
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn ext4_to_btrfs(
     source: &LockedSource,
     staged: &StagedImage,
     size: u64,
     label: &str,
-    allow_loss: bool,
+    plan: Ext4Plan,
 ) -> io::Result<()> {
     let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
-    check_ext4_tree(original.path(), allow_loss)?;
+    if !plan.native {
+        staged.file().set_len(size)?;
+        format_btrfs(staged.path(), size, label, Some(plan.nodesize))?;
+        let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
+        sync_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
+        super::reservations::transfer(original.path(), Some(converted.path()))?;
+        super::tree_metadata::restore(original.path(), converted.path(), |_, _, _| Ok(()))?;
+        verify_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
+        super::protection::preserve(original.path(), converted.path())?;
+        converted.close()?;
+        return original.close();
+    }
+    native_ext4_to_btrfs(source, &mut original, staged, size, label, plan)
+}
+
+fn native_ext4_to_btrfs(
+    source: &LockedSource,
+    original: &mut LoopMount,
+    staged: &StagedImage,
+    size: u64,
+    label: &str,
+    plan: Ext4Plan,
+) -> io::Result<()> {
+    let Ext4Plan {
+        layout, nodesize, ..
+    } = plan;
     copy_image(&source.path, staged.path())?;
     staged.verify_named_file()?;
     if size > source.size() {
         staged.file().set_len(size)?;
         run_tool(Command::new("resize2fs").arg(staged.path()))?;
     }
-    let (incompat, ro_compat) = read_ext4_feature_flags(&source.file)?;
-    let restore_xattrs = incompat & EXT4_FEATURE_INCOMPAT_EA_INODE != 0;
-    if ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
+    let restore_xattrs = layout.incompat & EXT4_FEATURE_INCOMPAT_EA_INODE != 0;
+    if layout.ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
         // Native conversion can leave ext4's hidden quota inodes unlinked on Btrfs.
         // The source preflight already required consent to discard this configuration.
         run_tool(
@@ -184,11 +281,14 @@ fn native_ext4_to_btrfs(
     if restore_xattrs {
         remove_staged_ext4_xattrs(staged.path())?;
     }
-    if restore_xattrs || ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
+    if restore_xattrs || layout.ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
         check_ext4(staged.path())?;
     }
     let mut convert = Command::new("btrfs-convert");
     convert.arg("--no-progress");
+    if nodesize > DEFAULT_BTRFS_NODE_SIZE {
+        convert.arg("--nodesize").arg(nodesize.to_string());
+    }
     if restore_xattrs {
         // btrfs-convert cannot read all external ext4 xattr values itself.
         convert.arg("--no-xattr");
@@ -199,6 +299,7 @@ fn native_ext4_to_btrfs(
     run_tool(convert.arg(staged.path()))?;
 
     let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
+    super::protection::clear_write_protection(converted.path())?;
     // The old filesystem is still available at the source pathname until publish.
     // Remove the tool-created rollback subvolume so the result can convert back
     // using its current files, including edits made after conversion.
@@ -217,14 +318,9 @@ fn native_ext4_to_btrfs(
         restore_posix_attributes(original.path(), converted.path())?;
     }
     super::reservations::transfer(original.path(), Some(converted.path()))?;
-    let original_root = original.path().metadata()?;
-    File::open(converted.path())?.set_times(
-        FileTimes::new()
-            .set_accessed(original_root.accessed()?)
-            .set_modified(original_root.modified()?),
-    )?;
-    super::protection::preserve(original.path(), converted.path())?;
+    super::tree_metadata::restore(original.path(), converted.path(), |_, _, _| Ok(()))?;
     verify_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
+    super::protection::preserve(original.path(), converted.path())?;
     converted.close()?;
     original.close()
 }
@@ -275,22 +371,30 @@ fn ntfs_to_btrfs(
     let mut original = checked_ntfs_import(source, staged.path(), options)?;
     eprintln!("WARNING: Btrfs will assign new creation timestamps to imported NTFS entries");
     staged.file().set_len(size)?;
-    let mut mkfs = Command::new("mkfs.btrfs");
-    mkfs.args(["--quiet", "--nodiscard", "--data", "single"]);
-    if size < 1024 * 1024 * 1024 {
-        mkfs.args(["--mixed", "--metadata", "single"]);
-    } else {
-        mkfs.args(["--metadata", "dup"]);
-    }
-    if !label.is_empty() {
-        mkfs.arg("--label").arg(label);
-    }
-    run_tool(mkfs.arg(staged.path()))?;
+    format_btrfs(staged.path(), size, label, None)?;
     let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
     copy_tree(original.path(), converted.path(), TreeAttributes::None)?;
     super::ntfs_import::restore_metadata(original.path(), converted.path())?;
     converted.close()?;
     original.close()
+}
+
+fn format_btrfs(image: &Path, size: u64, label: &str, nodesize: Option<usize>) -> io::Result<()> {
+    let mut mkfs = Command::new("mkfs.btrfs");
+    mkfs.args(["--quiet", "--nodiscard", "--data", "single"]);
+    if let Some(nodesize) = nodesize {
+        mkfs.args(["--nodesize", &nodesize.to_string(), "--sectorsize", "4096"]);
+    }
+    let small = size < 1024 * 1024 * 1024;
+    if small && nodesize.is_none_or(|node| node == BLOCK_SIZE as usize) {
+        mkfs.args(["--mixed", "--metadata", "single"]);
+    } else {
+        mkfs.args(["--metadata", if small { "single" } else { "dup" }]);
+    }
+    if !label.is_empty() {
+        mkfs.arg("--label").arg(label);
+    }
+    run_tool(mkfs.arg(image))
 }
 
 fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {

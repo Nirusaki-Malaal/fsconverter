@@ -576,6 +576,188 @@ def btrfs_large_xattrs(root, binary):
     print("Verified large and aggregate xattrs through an ext4 and Btrfs round trip", flush=True)
 
 
+def ext4_xattr_geometry(root, binary):
+    image = root / "wide-xattr.img"
+    sparse_image(image, 256)
+    run("mkfs.ext4", "-q", "-b", "4096", "-O", "ea_inode", image)
+    value = b"p" * 65000
+    with mount(root / "wide-xattr-source", image, "ext4", writable=True) as src:
+        (src / "payload").write_bytes(b"payload")
+        os.setxattr(src / "payload", "user.wide", value)
+        os.setxattr(src / "payload", "user.oversize", b"x" * 65536)
+    before = checksum(image)
+    for flags in ((), ("--commit",)):
+        expect_error(binary, image, "--to", "btrfs", *flags, message=b"exceeds the maximum Btrfs metadata node size")
+    assert checksum(image) == before
+
+    with mount(root / "wide-xattr-remove", image, "ext4", writable=True) as src:
+        os.removexattr(src / "payload", "user.oversize")
+    run(binary, image, "--to", "btrfs")
+    convert(binary, image, "btrfs")
+    superblock = run("btrfs", "inspect-internal", "dump-super", image)
+    assert any(line.split() == [b"nodesize", b"65536"] for line in superblock.splitlines())
+    with mount(root / "wide-xattr-dest", image, "btrfs") as dest:
+        assert (dest / "payload").read_bytes() == b"payload"
+        assert os.getxattr(dest / "payload", "user.wide") == value
+    collision = root / "packed-xattrs.img"
+    sparse_image(collision, 256)
+    run("mkfs.ext4", "-q", "-b", "4096", "-O", "ea_inode", collision)
+    # These two names share a Btrfs item because their name hashes collide.
+    packed = {
+        "user.key-f3275432b73bd2fe": b"a" * 12000,
+        "user.key-5f98c0318d899fb2": b"b" * 12000,
+    }
+    with mount(root / "packed-xattrs-source", collision, "ext4", writable=True) as src:
+        (src / "payload").touch()
+        for name, data in packed.items():
+            os.setxattr(src / "payload", name, data)
+    convert(binary, collision, "btrfs")
+    superblock = run("btrfs", "inspect-internal", "dump-super", collision)
+    assert any(line.split() == [b"nodesize", b"32768"] for line in superblock.splitlines())
+    with mount(root / "packed-xattrs-dest", collision, "btrfs") as dest:
+        assert {name: os.getxattr(dest / "payload", name) for name in packed} == packed
+    print("Verified adaptive Btrfs node sizing and oversize xattr refusal", flush=True)
+
+
+def ext4_small_blocks(root, binary):
+    for block_size in (1024, 2048):
+        image = root / f"ext4-blocks-{block_size}.img"
+        sparse_image(image, 64)
+        run("mkfs.ext4", "-q", "-b", str(block_size), "-L", "small-blocks", image)
+        stamp = 1_700_000_000_000_123_456
+        with mount(root / f"small-ext4-source-{block_size}", image, "ext4", writable=True) as src:
+            path = src / "payload"
+            path.write_bytes(b"small block")
+            os.link(path, src / "alias")
+            (src / "link").symlink_to("payload")
+            (src / "ext2_saved").write_bytes(b"user file")
+            os.setxattr(path, "user.small", b"attribute")
+            run("setfacl", "-m", "u:12345:r--", path)
+            run("fallocate", "-n", "-o", "8M", "-l", "1M", path)
+            os.utime(path, ns=(stamp, stamp))
+            run("chattr", "+i", path)
+
+        before = checksum(image)
+        for flags in ((), ("--commit",)):
+            expect_error(binary, image, "--to", "btrfs", *flags, message=b"requires a staged file copy")
+        assert checksum(image) == before
+        run(binary, image, "--to", "btrfs", "--allow-lossy-metadata")
+        convert(binary, image, "btrfs", "--allow-lossy-metadata")
+        assert run("blkid", "-p", "-s", "LABEL", "-o", "value", image).strip() == b"small-blocks"
+        with mount(root / f"small-btrfs-dest-{block_size}", image, "btrfs") as dest:
+            path = dest / "payload"
+            info = path.stat()
+            assert info.st_size == len(b"small block")
+            assert (info.st_atime_ns, info.st_mtime_ns) == (stamp, stamp)
+            assert info.st_ino == (dest / "alias").stat().st_ino
+            assert info.st_blocks >= 1024**2 // 512
+            assert path.read_bytes() == b"small block"
+            assert (dest / "link").readlink() == Path("payload")
+            assert os.getxattr(path, "user.small") == b"attribute"
+            assert b"user:12345:r--" in run("getfacl", "-n", path)
+            assert b"i" in run("lsattr", "-d", path).split()[0]
+            assert (dest / "ext2_saved").read_bytes() == b"user file"
+
+    image = root / "ext4-unaligned-reservation.img"
+    sparse_image(image, 64)
+    run("mkfs.ext4", "-q", "-b", "1024", image)
+    with mount(root / "unaligned-source", image, "ext4", writable=True) as src:
+        (src / "reservation").touch()
+        run("fallocate", "-n", "-o", "9K", "-l", "1K", src / "reservation")
+    before = checksum(image)
+    for flags in ((), ("--commit",)):
+        expect_error(binary, image, "--to", "btrfs", "--allow-lossy-metadata", *flags,
+                     message=b"not aligned to the 4096-byte Btrfs allocation unit")
+    assert checksum(image) == before
+    print("Verified staged conversion of 1 KiB and 2 KiB ext4 images", flush=True)
+
+
+def ext4_copy_only_layouts(root, binary):
+    for feature in ("bigalloc", "inline_data"):
+        image = root / f"copy-layout-{feature}.img"
+        sparse_image(image, 256)
+        run("mkfs.ext4", "-q", "-b", "4096", "-O", feature, image)
+        with mount(root / f"copy-layout-src-{feature}", image, "ext4", writable=True) as src:
+            (src / "nested").mkdir()
+            (src / "nested/file").write_bytes(b"small inline or clustered payload")
+            os.link(src / "nested/file", src / "alias")
+        before = checksum(image)
+        for args in ((), ("--commit",)):
+            expect_error(binary, image, "--to", "btrfs", *args,
+                         message=f"ext4 {feature} requires a staged file copy".encode())
+        assert checksum(image) == before
+        run(binary, image, "--to", "btrfs", "--allow-lossy-metadata")
+        convert(binary, image, "btrfs", "--allow-lossy-metadata")
+        with mount(root / f"copy-layout-dest-{feature}", image, "btrfs") as dest:
+            assert (dest / "nested/file").read_bytes() == b"small inline or clustered payload"
+            assert (dest / "alias").stat().st_ino == (dest / "nested/file").stat().st_ino
+    print("Verified conversion of inline-data and bigalloc ext4 layouts", flush=True)
+
+
+def ext4_small_image_and_native_times(root, binary):
+    stamp = (1_700_000_000_123_456_789, 1_700_000_000_987_654_321)
+    for size in (32, 64):
+        value = b"x" * (12000 if size == 64 else 1000)
+        image = root / f"small-native-{size}.img"
+        sparse_image(image, size)
+        run("mkfs.ext4", "-q", "-b", "4096", "-O", "ea_inode", image)
+        with mount(root / f"small-native-source-{size}", image, "ext4", writable=True) as src:
+            (src / "file").write_bytes(b"small image payload")
+            (src / "link").symlink_to("file")
+            os.setxattr(src / "file", "user.large", value)
+            for name in ("file", "link"):
+                os.utime(src / name, ns=stamp, follow_symlinks=False)
+            run("chattr", "+i", src / "file")
+        before = checksum(image)
+        for flags in ((), ("--commit",)):
+            expect_error(binary, image, "--to", "btrfs", *flags, message=b"targets below 112 MiB")
+        assert checksum(image) == before
+        if size == 32:
+            wide = root / "small-native-wide.img"
+            run("cp", "--sparse=always", image, wide)
+            with mount(root / "small-native-wide-source", wide, "ext4", writable=True) as src:
+                run("chattr", "-i", src / "file")
+                os.setxattr(src / "file", "user.large", b"x" * 12000)
+            wide_before = checksum(wide)
+            for flags in ((), ("--commit",)):
+                expect_error(binary, wide, "--to", "btrfs", "--allow-lossy-metadata", *flags,
+                             message=b"Supply --size-mib 45 or larger")
+            assert checksum(wide) == wide_before
+
+        native = root / f"expanded-native-{size}.img"
+        run("cp", "--sparse=always", image, native)
+        convert(binary, native, "btrfs", "--size-mib", "128")
+        convert(binary, image, "btrfs", "--allow-lossy-metadata")
+        assert image.stat().st_size == size * 1024**2
+        assert native.stat().st_size == 128 * 1024**2
+        for output, kind in ((image, "copy"), (native, "native")):
+            with mount(root / f"small-native-dest-{size}-{kind}", output, "btrfs") as dest:
+                for name in ("file", "link"):
+                    st = (dest / name).lstat()
+                    assert (st.st_atime_ns, st.st_mtime_ns) == stamp, (kind, name, st)
+                assert (dest / "link").readlink() == Path("file")
+                assert (dest / "file").read_bytes() == b"small image payload"
+                assert os.getxattr(dest / "file", "user.large") == value
+                assert b"i" in run("lsattr", "-d", dest / "file").split()[0]
+    print("Verified small ext4 image conversion and native symlink timestamps", flush=True)
+
+
+def ext4_protected_root(root, binary):
+    for flag in ("i", "a"):
+        image = root / f"protected-root-{flag}.img"
+        sparse_image(image, 256)
+        run("mkfs.ext4", "-q", "-b", "4096", image)
+        with mount(root / f"protected-root-ext4-{flag}", image, "ext4", writable=True) as src:
+            (src / "payload").write_bytes(b"root protection")
+            run("chattr", f"+{flag}", src)
+        convert(binary, image, "btrfs")
+        with mount(root / f"protected-root-btrfs-{flag}", image, "btrfs") as dest:
+            assert flag.encode() in run("lsattr", "-d", dest).split()[0]
+            assert (dest / "payload").read_bytes() == b"root protection"
+            assert not (dest / "ext2_saved").exists()
+    print("Verified native conversion of immutable and append-only ext4 roots", flush=True)
+
+
 def preserve_preallocation(root, binary, source_kind, destination_kind):
     root.mkdir()
     mib = 1024**2
@@ -742,6 +924,11 @@ def main():
         verity_loss_guard(root, binary)
         btrfs_quota_and_compression(root, binary)
         btrfs_large_xattrs(root, binary)
+        ext4_xattr_geometry(root, binary)
+        ext4_small_blocks(root, binary)
+        ext4_protected_root(root, binary)
+        ext4_small_image_and_native_times(root, binary)
+        ext4_copy_only_layouts(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
         publication_failures(root, binary)

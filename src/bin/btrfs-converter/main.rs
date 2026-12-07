@@ -7,6 +7,8 @@ mod ntfs_import;
 mod protection;
 mod reservations;
 mod timestamps;
+mod tree_metadata;
+mod xattr_geometry;
 
 use std::env;
 use std::ffi::OsString;

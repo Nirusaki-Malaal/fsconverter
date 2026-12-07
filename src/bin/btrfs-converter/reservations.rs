@@ -180,6 +180,38 @@ fn restore(path: &Path, source_metadata: &Metadata, ranges: &[Range<u64>]) -> io
 /// Copy unwritten reservations to a Linux filesystem, or require consent before an NTFS
 /// conversion whose writer would represent them as holes.
 pub fn transfer(source: &Path, destination: Option<&Path>) -> io::Result<()> {
+    visit(source, |relative, stat, ranges| {
+        let Some(root) = destination else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
+                "{} has preallocated ranges. Pass --allow-lossy-metadata to convert them to NTFS sparse ranges",
+                relative.display()
+            )));
+        };
+        restore(&root.join(relative), stat, ranges)
+    })
+}
+
+pub fn check_alignment(source: &Path, block_size: u64) -> io::Result<()> {
+    visit(source, |relative, _, ranges| {
+        if ranges
+            .iter()
+            .any(|range| range.start % block_size != 0 || range.end % block_size != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "preallocated range on {relative:?} is not aligned to the {block_size}-byte Btrfs allocation unit"
+                ),
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn visit(
+    source: &Path,
+    mut visit_file: impl FnMut(&Path, &Metadata, &[Range<u64>]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut directories = vec![source.to_path_buf()];
     let mut seen = HashSet::new();
 
@@ -197,23 +229,24 @@ pub fn transfer(source: &Path, destination: Option<&Path>) -> io::Result<()> {
             }
 
             let file = File::open(&path)?;
-            let ranges: Vec<_> = mapped_extents(&file)
-                .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?
-                .into_iter()
-                .filter_map(|extent| extent.unwritten.then_some(extent.bytes))
-                .collect();
+            let extents = mapped_extents(&file)
+                .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+            let mut ranges: Vec<Range<u64>> = Vec::new();
+            for extent in extents.into_iter().filter(|extent| extent.unwritten) {
+                if let Some(previous) = ranges.last_mut() {
+                    if previous.end == extent.bytes.start {
+                        previous.end = extent.bytes.end;
+                        continue;
+                    }
+                }
+                ranges.push(extent.bytes);
+            }
             if ranges.is_empty() {
                 continue;
             }
 
             let relative = path.strip_prefix(source).map_err(io::Error::other)?;
-            let Some(root) = destination else {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
-                    "{} has preallocated ranges. Pass --allow-lossy-metadata to convert them to NTFS sparse ranges",
-                    relative.display()
-                )));
-            };
-            restore(&root.join(relative), &stat, &ranges)?;
+            visit_file(relative, &stat, &ranges)?;
         }
     }
     Ok(())

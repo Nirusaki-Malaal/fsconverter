@@ -22,9 +22,9 @@ impl LoopMount {
             (Filesystem::Btrfs, false) => {
                 "ro,rescue=nologreplay,skip_balance,subvolid=5,nodev,nosuid,noexec"
             }
-            (Filesystem::Btrfs, true) => "rw,skip_balance,subvolid=5,nodev,nosuid,noexec",
+            (Filesystem::Btrfs, true) => "rw,noatime,skip_balance,subvolid=5,nodev,nosuid,noexec",
             (Filesystem::Ext4, false) => "ro,noload,nodev,nosuid,noexec",
-            (Filesystem::Ext4, true) => "rw,nodev,nosuid,noexec",
+            (Filesystem::Ext4, true) => "rw,noatime,nodev,nosuid,noexec",
             (Filesystem::Ntfs, _) => return Err(io::Error::other("NTFS requires the FUSE reader")),
         };
         let directory = tempfile::Builder::new()

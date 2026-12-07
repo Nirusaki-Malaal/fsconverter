@@ -116,12 +116,22 @@ pub fn check_btrfs_flags(source: &Path, to_ntfs: bool, allow_loss: bool) -> io::
     })
 }
 
+const WRITE_PROTECTION: IFlags = IFlags::IMMUTABLE.union(IFlags::APPEND);
+
+pub fn clear_write_protection(root: &Path) -> io::Result<()> {
+    let fd = open(root, OPEN_FLAGS, Mode::empty())?;
+    let flags = ioctl_getflags(&fd)?;
+    if flags.intersects(WRITE_PROTECTION) {
+        ioctl_setflags(&fd, flags - WRITE_PROTECTION)?;
+    }
+    Ok(())
+}
+
 pub fn clear_write_protections(root: &Path) -> io::Result<()> {
-    let protection = IFlags::IMMUTABLE | IFlags::APPEND;
     visit_flags(root, |relative, flags| {
-        if flags.intersects(protection) {
+        if flags.intersects(WRITE_PROTECTION) {
             let output = open(root.join(relative), OPEN_FLAGS, Mode::empty())?;
-            ioctl_setflags(&output, flags - protection)?;
+            ioctl_setflags(&output, flags - WRITE_PROTECTION)?;
         }
         Ok(())
     })

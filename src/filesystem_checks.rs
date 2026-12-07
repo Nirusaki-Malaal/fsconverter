@@ -20,8 +20,13 @@ pub fn ext4_quota_features(ro_compat: u32) -> Option<&'static str> {
     }
 }
 
-/// Return the incompatible and read-only-compatible ext4 feature words.
-pub fn read_ext4_feature_flags(file: &File) -> io::Result<(u32, u32)> {
+pub struct Ext4Layout {
+    pub block_size: u64,
+    pub incompat: u32,
+    pub ro_compat: u32,
+}
+
+pub fn read_ext4_layout(file: &File) -> io::Result<Ext4Layout> {
     let mut superblock = [0; 1024];
     file.read_exact_at(&mut superblock, 1024)?;
     require_clean_ext4_superblock(&superblock)?;
@@ -30,7 +35,15 @@ pub fn read_ext4_feature_flags(file: &File) -> io::Result<(u32, u32)> {
         word.copy_from_slice(&superblock[start..start + 4]);
         u32::from_le_bytes(word)
     };
-    Ok((feature_word(0x60), feature_word(0x64)))
+    let block_size = 1024u64
+        .checked_shl(feature_word(0x18))
+        .filter(|size| *size <= 64 * 1024)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 block size"))?;
+    Ok(Ext4Layout {
+        block_size,
+        incompat: feature_word(0x60),
+        ro_compat: feature_word(0x64),
+    })
 }
 
 pub(crate) fn require_clean_ext4_superblock(superblock: &[u8; 1024]) -> io::Result<()> {
