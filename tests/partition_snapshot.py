@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prototype persistent conversion staging in reserved space in the same partition."""
 
+import errno
 import hashlib
 import os
 import subprocess
@@ -25,6 +26,38 @@ def mapping(name, table):
         yield Path("/dev/mapper") / name
     finally:
         run("dmsetup", "remove", "--retry", name)
+
+
+def check_device_claims(root, name, device):
+    mountpoint = root / "claim-mount"
+    mountpoint.mkdir()
+    run("mkfs.ext4", "-q", "-b", "4096", device, str(PREFIX // 4096))
+    table = f"0 {SECTORS} linear {device} 0"
+    command = ["mount", "-t", "ext4", "-o", "ro,noload,nodev,nosuid,noexec", device, mountpoint]
+    run(*command)
+    try:
+        attempt = subprocess.run(["dmsetup", "create", name, "--table", table], capture_output=True)
+        if attempt.returncode == 0:
+            run("dmsetup", "remove", "--retry", name)
+            raise AssertionError("a mounted partition accepted a write-capable mapping")
+        assert b"Device or resource busy" in attempt.stderr, attempt.stderr
+    finally:
+        run("umount", mountpoint)
+
+    with mapping(name, table):
+        attempt = subprocess.run(command, capture_output=True)
+        if attempt.returncode == 0:
+            run("umount", mountpoint)
+            raise AssertionError("the source partition mounted while held by device mapper")
+        # A holder excludes other kernel claims, not unrelated raw writers.
+        try:
+            fd = os.open(device, os.O_RDONLY | os.O_EXCL)
+        except OSError as error:
+            assert error.errno == errno.EBUSY, error
+        else:
+            os.close(fd)
+            raise AssertionError("a second exclusive owner opened the partition")
+    print("Verified mounted partitions reject mapper setup and an active mapper excludes new mount/exclusive claims.")
 
 
 def digest_prefix(device):
@@ -100,6 +133,7 @@ def exercise(root):
     token = "fsctest-" + uuid.uuid4().hex[:12]
     with partition(root, 512, partition_mib=256) as (image, device):
         edges = edge_bytes(image)
+        check_device_claims(root, f"{token}-claim", device)
         with mapping(f"{token}-data", f"0 {SECTORS} linear {device} 0") as data, mapping(
             f"{token}-cow", f"0 {SECTORS} linear {device} {SECTORS}"
         ) as cow:

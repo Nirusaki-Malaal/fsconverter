@@ -139,6 +139,19 @@ impl<'a> Journal<'a> {
         self.write(COMPLETE, transaction)
     }
 
+    /// Clear staging intent only after discarding the unmerged snapshot.
+    pub(super) fn clear_staging(&self, transaction: Transaction) -> io::Result<()> {
+        if self.inspect()? != Recovery::Staging(transaction) {
+            return Err(invalid("only a staging transaction can be discarded"));
+        }
+        self.file.write_all_at(&[0; BLOCK], self.offset(STAGING))?;
+        self.file.sync_all()
+    }
+
+    pub(super) fn flush(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
     fn offset(&self, phase: u8) -> u64 {
         self.partition_bytes - JOURNAL_BYTES + u64::from(phase - 1) * BLOCK as u64
     }
