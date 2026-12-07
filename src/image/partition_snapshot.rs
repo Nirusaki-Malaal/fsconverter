@@ -10,18 +10,18 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{major, makedev, minor, mknodat, FileType, Mode, CWD};
 
+use super::block::{require_snapshot_alignment, sysfs_path};
 use super::io::capture;
-use super::partition_journal::Transaction;
+use super::partition_journal::{Transaction, CHUNK};
 use super::partition_transaction::SnapshotBackend;
 
 const SECTOR: u64 = 512;
-// The journal reserves space aligned to this same 4 KiB chunk size.
-const CHUNK: u64 = 4096;
 
 pub struct DeviceSnapshot<Stage, Verify> {
     // Drop the store before the origin so at least one claim remains during cleanup.
     store: Mapping,
     origin: Mapping,
+    _claim: File,
     partition: File,
     transaction: Transaction,
     name: String,
@@ -54,11 +54,11 @@ where
         {
             return Err(invalid("partition and reserved snapshot geometry differ"));
         }
-        if reserved.end - reserved.start < 3 * CHUNK {
-            return Err(invalid(
-                "reserved space cannot hold snapshot metadata and data",
-            ));
-        }
+        require_snapshot_alignment(partition, CHUNK)?;
+        // Different device nodes can refer to the same partition, so take the
+        // advisory lock on the kernel's canonical device entry.
+        let claim = File::open(sysfs_path(metadata.rdev())?.join("dev"))?;
+        claim.try_lock()?;
         let name =
             transaction
                 .operation_id
@@ -82,6 +82,7 @@ where
         Ok(Self {
             store,
             origin,
+            _claim: claim,
             partition: partition.try_clone()?,
             transaction,
             name,

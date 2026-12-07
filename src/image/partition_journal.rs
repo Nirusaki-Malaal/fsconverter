@@ -11,6 +11,7 @@ use std::os::unix::fs::FileExt;
 use crate::adapters::Filesystem;
 
 const BLOCK: usize = 4096;
+pub(super) const CHUNK: u64 = BLOCK as u64;
 const MAGIC: &[u8; 8] = b"FSCJNL01";
 const STAGING: u8 = 1;
 const MERGING: u8 = 2;
@@ -31,7 +32,7 @@ impl Layout {
         if partition_bytes % BLOCK as u64 != 0
             || filesystem_bytes % BLOCK as u64 != 0
             || filesystem_bytes == 0
-            || partition_bytes.saturating_sub(filesystem_bytes) < JOURNAL_BYTES + BLOCK as u64
+            || partition_bytes.saturating_sub(filesystem_bytes) < JOURNAL_BYTES + 3 * CHUNK
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -96,6 +96,36 @@ impl Partition {
     }
 }
 
+pub(super) fn require_snapshot_alignment(file: &File, chunk_bytes: u64) -> io::Result<()> {
+    let sysfs = sysfs_path(file.metadata()?.rdev())?;
+    if !sysfs.join("partition").try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot requires a partition device",
+        ));
+    }
+    let disk = sysfs
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent disk in sysfs"))?;
+    let logical = read_number(&disk.join("queue/logical_block_size"))?;
+    let physical = read_number(&disk.join("queue/physical_block_size"))?;
+    let alignment_offset = read_number(&sysfs.join("alignment_offset"))?;
+    let start_bytes = read_number(&sysfs.join("start"))?.checked_mul(512);
+    if logical == 0
+        || physical == 0
+        || chunk_bytes % logical != 0
+        || chunk_bytes % physical != 0
+        || alignment_offset != 0
+        || !start_bytes.is_some_and(|start| start % chunk_bytes == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "partition is not aligned for isolated snapshot and journal writes",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_partition_id(value: &str) -> Option<[u8; 16]> {
     if value.len() != 36 || ![8, 13, 18, 23].iter().all(|&i| value.as_bytes()[i] == b'-') {
         return None;
@@ -112,7 +142,7 @@ fn parse_partition_id(value: &str) -> Option<[u8; 16]> {
     (id != [0; 16]).then_some(id)
 }
 
-fn sysfs_path(device: u64) -> io::Result<std::path::PathBuf> {
+pub(super) fn sysfs_path(device: u64) -> io::Result<std::path::PathBuf> {
     fs::canonicalize(format!(
         "/sys/dev/block/{}:{}",
         major(device),

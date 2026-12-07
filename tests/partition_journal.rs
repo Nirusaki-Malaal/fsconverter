@@ -298,6 +298,14 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
         Ok(())
     };
     let mut backend = DeviceSnapshot::claim(&block, tx, stage, verify).unwrap();
+    let competing = Transaction {
+        operation_id: [4; 16],
+        ..tx
+    };
+    let competing_alias = fixture.path().join("same-partition");
+    std::os::unix::fs::symlink(&partition, &competing_alias).unwrap();
+    let duplicate = DeviceSnapshot::claim(&open(&competing_alias), competing, stage, verify);
+    assert!(matches!(duplicate, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
     let error = convert(&journal, &mut backend, tx).unwrap_err();
     assert!(
         error
@@ -307,6 +315,15 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
     );
     backend.close().unwrap();
     assert!(status(&partition).contains("Interrupted staging"));
+    let preflight = Command::new(env!("CARGO_BIN_EXE_partition-converter"))
+        .arg("preflight-ext4-to-btrfs")
+        .arg(&partition)
+        .output()
+        .unwrap();
+    assert!(!preflight.status.success());
+    assert!(
+        String::from_utf8_lossy(&preflight.stderr).contains("partition has a conversion journal")
+    );
     Filesystem::Ext4.check(&partition).unwrap();
 
     let mut backend = DeviceSnapshot::claim(&block, tx, stage, verify).unwrap();
