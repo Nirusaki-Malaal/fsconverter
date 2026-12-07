@@ -222,10 +222,13 @@ fn btrfs_to_other(
     ensure_no_subvolumes(original.path())?;
     if options.destination == Filesystem::Ext4 {
         staged.file().set_len(size)?;
-        populate_ext4(original.path(), staged.path(), size, label)?;
+        populate_ext4(original.path(), staged.path(), size, label, true)?;
         return original.close();
     }
 
+    if !options.allow_lossy_metadata {
+        super::reservations::transfer(original.path(), None)?;
+    }
     let work = staged
         .path()
         .parent()
@@ -236,7 +239,7 @@ fn btrfs_to_other(
         .create_new(true)
         .open(&work)?
         .set_len(size)?;
-    populate_ext4(original.path(), &work, size, "")?;
+    populate_ext4(original.path(), &work, size, "", false)?;
     original.close()?;
     let converter = env::current_exe()?.with_file_name("ext4-to-ntfs");
     let mut cmd = Command::new(converter);
@@ -269,7 +272,13 @@ fn count_entries(root: &Path) -> io::Result<u64> {
     Ok(count)
 }
 
-fn populate_ext4(source: &Path, image: &Path, size: u64, label: &str) -> io::Result<()> {
+fn populate_ext4(
+    source: &Path,
+    image: &Path,
+    size: u64,
+    label: &str,
+    preserve_reservations: bool,
+) -> io::Result<()> {
     let inodes = (count_entries(source)? + 128).max(size / 16384);
     let mut cmd = Command::new("mkfs.ext4");
     cmd.args(["-q", "-b", "4096", "-m", "0", "-E", "nodiscard", "-N"])
@@ -280,8 +289,12 @@ fn populate_ext4(source: &Path, image: &Path, size: u64, label: &str) -> io::Res
     run_tool(cmd.arg(image))?;
     let mut converted = LoopMount::open(image, Filesystem::Ext4, true)?;
     fs::remove_dir(converted.path().join("lost+found"))?;
-    copy_tree(source, converted.path(), true)?;
+    sync_tree(source, converted.path(), true)?;
+    if preserve_reservations {
+        super::reservations::transfer(source, Some(converted.path()))?;
+    }
     super::protection::preserve(source, converted.path())?;
+    verify_tree(source, converted.path(), true)?;
     converted.close()
 }
 
@@ -307,13 +320,17 @@ fn rsync_command(posix_attrs: bool) -> Command {
 }
 
 fn copy_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {
+    sync_tree(source, destination, posix_attrs)?;
+    verify_tree(source, destination, posix_attrs)
+}
+
+fn sync_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {
     run_tool(
         rsync_command(posix_attrs)
             .arg("--")
             .arg(trailing_slash(source))
             .arg(trailing_slash(destination)),
-    )?;
-    verify_tree(source, destination, posix_attrs)
+    )
 }
 
 fn verify_tree(source: &Path, destination: &Path, posix_attrs: bool) -> io::Result<()> {

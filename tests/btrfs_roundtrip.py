@@ -184,7 +184,8 @@ def preserve_protection_and_empty_directory(root, binary):
     sparse_image(image, 256)
     run("mkfs.btrfs", "-q", "-K", "-r", tree, image)
     with mount(root / "protection-source", image, "btrfs", writable=True) as dest:
-        run("chattr", "+i", dest / "immutable")
+        run("chattr", "+iAd", dest / "immutable")
+        run("chattr", "+Ad", dest / "lost+found")
         run("chattr", "+a", dest / "append-only")
 
     for_ntfs = root / "protection-to-ntfs.img"
@@ -197,11 +198,64 @@ def preserve_protection_and_empty_directory(root, binary):
 
     convert(binary, image, "ext4")
     with mount(root / "protection-destination", image, "ext4") as dest:
-        assert b"i" in run("lsattr", "-d", dest / "immutable").split()[0]
+        assert set(b"iAd") <= set(run("lsattr", "-d", dest / "immutable").split()[0])
+        assert set(b"Ad") <= set(run("lsattr", "-d", dest / "lost+found").split()[0])
         assert b"a" in run("lsattr", "-d", dest / "append-only").split()[0]
         assert (dest / "lost+found").is_dir()
         assert not list((dest / "lost+found").iterdir())
     print("Verified inode protection and intentional empty lost+found preservation", flush=True)
+
+
+def preserve_preallocation(root, binary):
+    mib = 1024**2
+    image = root / "preallocation.img"
+    sparse_image(image, 256)
+    run("mkfs.btrfs", "-q", "-K", image)
+    with mount(root / "preallocation-source", image, "btrfs", writable=True) as src:
+        mixed = src / "mixed"
+        mixed.write_bytes(b"head")
+        run("fallocate", "-o", "8M", "-l", "4M", mixed)
+        run("fallocate", "-n", "-o", "16M", "-l", "2M", mixed)
+        os.link(mixed, src / "alias")
+        empty = src / "empty"
+        empty.touch()
+        run("fallocate", "-n", "-o", "4M", "-l", "1M", empty)
+        timestamp = 1_700_000_000_123_456_789
+        os.utime(mixed, ns=(timestamp, timestamp))
+
+    for_ntfs = root / "preallocation-to-ntfs.img"
+    run("cp", "--sparse=always", image, for_ntfs)
+    before = checksum(for_ntfs)
+    expect_error(binary, for_ntfs, "--to", "ntfs", "--commit", message=b"has preallocated ranges")
+    assert checksum(for_ntfs) == before
+    convert(binary, for_ntfs, "ntfs", "--allow-lossy-metadata")
+    assert run("ntfscat", for_ntfs, "/mixed") == b"head" + bytes(12 * mib - 4)
+
+    convert(binary, image, "ext4")
+    with mount(root / "preallocation-destination", image, "ext4") as dest:
+        mixed = dest / "mixed"
+        actual = mixed.stat()
+        assert actual.st_size == 12 * mib
+        assert (actual.st_atime_ns, actual.st_mtime_ns) == (timestamp, timestamp), actual
+        assert actual.st_ino == (dest / "alias").stat().st_ino
+        assert actual.st_blocks * 512 == 4096 + 6 * mib
+        assert mixed.read_bytes() == b"head" + bytes(12 * mib - 4)
+        empty = dest / "empty"
+        assert empty.stat().st_size == 0
+        assert empty.stat().st_blocks * 512 == mib
+
+        def logical_ranges(path):
+            for row in run("filefrag", "-b1", "-v", "-e", path).splitlines():
+                columns = row.split(b":")
+                if columns[0].strip().isdigit():
+                    start, end = columns[1].split(b"..")
+                    yield int(start), int(end) + 1
+
+        assert list(logical_ranges(mixed)) == [
+            (0, 4096), (8 * mib, 12 * mib), (16 * mib, 18 * mib)
+        ]
+        assert list(logical_ranges(empty)) == [(4 * mib, 5 * mib)]
+    print("Verified sparse holes, reservations past EOF, hard links, timestamps, and NTFS loss consent", flush=True)
 
 
 def publication_failures(root, binary):
@@ -294,6 +348,7 @@ def main():
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)
         preserve_protection_and_empty_directory(root, binary)
+        preserve_preallocation(root, binary)
         publication_failures(root, binary)
         races(root / "race", binary, args.workers, False)
         races(root / "interrupted", binary, args.workers, True)

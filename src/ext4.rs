@@ -1038,7 +1038,7 @@ impl<'a> Ext4Reader<'a> {
                     || meta.uid != 0
                     || meta.gid != 0
                     || meta.xattrs
-                    || meta.write_protected
+                    || meta.nonportable_flags
             })
             .count();
 

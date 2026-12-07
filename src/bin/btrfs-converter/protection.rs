@@ -1,22 +1,12 @@
 use std::io;
 use std::path::Path;
-use std::process::Command;
 
-use ext4_to_ntfs::image_io::run_tool;
-use rustix::fs::{statx, AtFlags, StatxAttributes, StatxFlags, CWD};
+use rustix::fs::{ioctl_getflags, ioctl_setflags, open, IFlags, Mode, OFlags};
 
-const PROTECTION: StatxAttributes = StatxAttributes::IMMUTABLE.union(StatxAttributes::APPEND);
-
-fn attributes(path: &Path) -> io::Result<StatxAttributes> {
-    let info = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::TYPE)?;
-    if !info.stx_attributes_mask.contains(PROTECTION) {
-        return Err(io::Error::other(format!(
-            "cannot verify inode protection flags on {}",
-            path.display()
-        )));
-    }
-    Ok(info.stx_attributes & PROTECTION)
-}
+const PRESERVED: IFlags = IFlags::IMMUTABLE
+    .union(IFlags::APPEND)
+    .union(IFlags::NOATIME)
+    .union(IFlags::NODUMP);
 
 pub fn preserve(source: &Path, destination: &Path) -> io::Result<()> {
     let mut pending = vec![source.to_path_buf()];
@@ -29,24 +19,27 @@ pub fn preserve(source: &Path, destination: &Path) -> io::Result<()> {
         } else if !kind.is_file() {
             continue;
         }
-        let wanted = attributes(&path)?;
-        if wanted.is_empty() {
+
+        let open_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let input = open(&path, open_flags, Mode::empty())?;
+        let desired = ioctl_getflags(&input)? & PRESERVED;
+        if desired.is_empty() {
             continue;
         }
+
         let relative = path.strip_prefix(source).map_err(io::Error::other)?;
-        let target = destination.join(relative);
-        if attributes(&target)? != wanted {
-            let mode = if wanted == PROTECTION {
-                "+ai"
-            } else if wanted.contains(StatxAttributes::IMMUTABLE) {
-                "+i"
-            } else {
-                "+a"
-            };
-            run_tool(Command::new("chattr").arg(mode).arg(&target))?;
-            if attributes(&target)? != wanted {
+        let output = open(destination.join(relative), open_flags, Mode::empty())?;
+        let current = ioctl_getflags(&output)?;
+        if current & PRESERVED != desired {
+            ioctl_setflags(&output, (current - PRESERVED) | desired).map_err(|err| {
+                io::Error::other(format!(
+                    "could not copy inode flags on {}: {err}",
+                    relative.display()
+                ))
+            })?;
+            if ioctl_getflags(&output)? & PRESERVED != desired {
                 return Err(io::Error::other(format!(
-                    "inode protection flags differ on staged file {}",
+                    "inode flags differ on staged file {}",
                     relative.display()
                 )));
             }
