@@ -13,8 +13,12 @@ use crate::windows_names::sanitize_dir_names;
 
 use super::{disk::SafeDiskWriter, EXT4_ROOT_INO};
 
+const RENAME_PREVIEW_LIMIT: usize = 20;
+type DirectoryParents = HashMap<u32, (u32, String, String)>;
+
 pub(super) struct DirectoryEntries {
     pub(super) verification: HashMap<u32, Vec<(String, u32)>>,
+    pub(super) rename_count: usize,
     pub(super) renames: Vec<(String, String)>,
     pub(super) filenames: HashMap<u32, Vec<Vec<u8>>>,
     pub(super) indexes: HashMap<u32, Vec<DirIndexItem>>,
@@ -26,14 +30,16 @@ pub(super) fn build_directory_entries(
     ext4_to_mft: &HashMap<u32, (u64, u16)>,
     tmpl: &NtfsTemplate,
     verify: bool,
-) -> DirectoryEntries {
+) -> io::Result<DirectoryEntries> {
     let mut verification = HashMap::new();
     let mut root_reserved: HashSet<Vec<u16>> = HashSet::new();
     for sys_item in &tmpl.root_system_entries {
         root_reserved.insert(tmpl.upcase.fold_utf16(&sys_item.name_utf16));
     }
 
-    let mut all_renames: Vec<(String, String)> = Vec::new();
+    let mut rename_count = 0;
+    let mut rename_preview = Vec::new();
+    let mut parents = DirectoryParents::new();
     // Map: ext4_ino -> Vec<fn_value> (supports hard links: multiple $FILE_NAME attrs!)
     let mut inode_fn_values: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
     // Map: dir_ext4_ino -> Vec<DirIndexItem>
@@ -62,7 +68,13 @@ pub(super) fn build_directory_entries(
             &empty_set
         };
         let (clean_names, renames) = sanitize_dir_names(&raw_names, &tmpl.upcase, reserved);
-        all_renames.extend(renames);
+        rename_count += renames.len();
+        rename_preview.extend(
+            renames
+                .into_iter()
+                .take(RENAME_PREVIEW_LIMIT - rename_preview.len())
+                .map(|(old, new)| (dir_ino, old, new)),
+        );
         if verify {
             verification.insert(
                 dir_ino,
@@ -86,8 +98,19 @@ pub(super) fn build_directory_entries(
             items.extend(tmpl.root_system_entries.clone());
         }
 
-        for ((_, child_ino), clean_name) in valid_children.iter().zip(clean_names.iter()) {
+        for ((original, child_ino), clean_name) in valid_children.iter().zip(clean_names.iter()) {
             let child_node = &scan.nodes[child_ino];
+            if matches!(child_node.kind, FsNodeKind::Dir { .. }) {
+                if parents
+                    .insert(*child_ino, (dir_ino, original.clone(), clean_name.clone()))
+                    .is_some()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ext4 directory has multiple parents",
+                    ));
+                }
+            }
             let (child_mft, child_seq) = ext4_to_mft[child_ino];
             let child_ref = make_mft_ref(child_mft, child_seq);
 
@@ -160,12 +183,47 @@ pub(super) fn build_directory_entries(
         dir_index_items.insert(dir_ino, items);
     }
 
-    DirectoryEntries {
+    let renames = rename_preview
+        .iter()
+        .map(|(parent, old, new)| relative_rename(&parents, *parent, old, new))
+        .collect::<io::Result<_>>()?;
+    Ok(DirectoryEntries {
         verification,
-        renames: all_renames,
+        rename_count,
+        renames,
         filenames: inode_fn_values,
         indexes: dir_index_items,
+    })
+}
+
+fn relative_rename(
+    parents: &DirectoryParents,
+    mut parent: u32,
+    old: &str,
+    new: &str,
+) -> io::Result<(String, String)> {
+    let mut source = vec![old];
+    let mut destination = vec![new];
+    while parent != EXT4_ROOT_INO {
+        let (next, old_name, new_name) = parents.get(&parent).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing parent for an ext4 directory",
+            )
+        })?;
+        if source.len() > parents.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cycle in ext4 directories",
+            ));
+        }
+        source.push(old_name);
+        destination.push(new_name);
+        parent = *next;
     }
+    source.reverse();
+    destination.reverse();
+    Ok((source.join("/"), destination.join("/")))
 }
 
 /// Validate full lengths after renaming, using UTF-16 units rather than bytes.
@@ -299,6 +357,7 @@ mod tests {
         let root = EXT4_ROOT_INO;
         let mut directories = DirectoryEntries {
             verification: HashMap::new(),
+            rename_count: 0,
             renames: Vec::new(),
             filenames: HashMap::new(),
             indexes: HashMap::new(),

@@ -355,13 +355,14 @@ fn print_report(report: ConversionReport, started: Instant) {
             report.windows_long_paths
         );
     }
-    if !report.renames.is_empty() {
-        println!("  Sanitized filenames ({}):", report.renames.len());
-        for (old, new) in report.renames.iter().take(20) {
-            println!("    '{old}' -> '{new}'");
+    if report.rename_count > 0 {
+        println!("  Sanitized filenames ({}):", report.rename_count);
+        for (old, new) in &report.renames {
+            println!("    {old:?} -> {new:?}");
         }
-        if report.renames.len() > 20 {
-            println!("    ... and {} more", report.renames.len() - 20);
+        let omitted = report.rename_count - report.renames.len();
+        if omitted > 0 {
+            println!("    ... and {omitted} more");
         }
     }
     println!("------------------------------------------------------------");

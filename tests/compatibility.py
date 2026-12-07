@@ -111,6 +111,36 @@ def timestamp_and_path(root, forward):
     print("Post-2038, pre-1970, subsecond, Unicode, occupied suffix, and long-path fixtures passed", flush=True)
 
 
+def rename_report_paths(root, forward):
+    tree = root / "rename-paths"
+    for folder, contents in (("one", b"one"), ("two?", b"two")):
+        (tree / folder).mkdir(parents=True)
+        (tree / folder / "bad:name").write_bytes(contents)
+    (tree / "line\nbreak").write_bytes(b"control")
+    (tree / "$MFT").write_bytes(b"user metadata name")
+    (tree / "$MFT_1").write_bytes(b"legal name")
+    image = root / "rename-paths.img"
+    make_ext4(image, tree, 64)
+    before = checksum(image)
+    preview = run(forward, image)
+    assert checksum(image) == before
+    expected = (
+        b'"one/bad:name" -> "one/bad_name"',
+        b'"two?/bad:name" -> "two_/bad_name"',
+        b'"line\\nbreak" -> "line_break"',
+        b'"$MFT" -> "$MFT_2"',
+    )
+    for report in (preview, run(forward, image, "--commit", "--verify-data")):
+        for line in expected:
+            assert line in report, report
+        assert b"line\nbreak" not in report
+    for name, data in (("/one/bad_name", b"one"), ("/two_/bad_name", b"two"),
+                       ("/line_break", b"control"), ("/$MFT_2", b"user metadata name"),
+                       ("/$MFT_1", b"legal name")):
+        assert run("ntfscat", image, name) == data
+    print("Verified unambiguous rename reports and reserved NTFS root names", flush=True)
+
+
 def posix_metadata_guard(root, forward):
     tree = root / "posix"
     tree.mkdir()
@@ -347,6 +377,7 @@ def main():
         ntfs = root / "ntfs.img"
         make_ntfs(ntfs, root / "ntfs-mount", {"payload": b"data"})
         timestamp_and_path(root, forward)
+        rename_report_paths(root, forward)
         posix_metadata_guard(root, forward)
         mapped_permissions(root, reverse)
         reverse_volume_labels(root, reverse)

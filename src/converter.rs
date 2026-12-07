@@ -40,6 +40,7 @@ pub struct ConversionReport {
     pub free_clusters_after: u64,
     pub total_clusters: u64,
     pub pre_commit_bytes_written: u64,
+    pub rename_count: usize,
     pub renames: Vec<(String, String)>,
     pub windows_long_paths: usize,
     pub committed: bool,
@@ -154,7 +155,7 @@ pub fn convert_ext4_to_ntfs(
     mft_records.resize(next_mft_no as usize, [0u8; MFT_RECORD_SIZE]);
 
     let mut entries =
-        names::build_directory_entries(&scan, &ordered_ext4_inos, &ext4_to_mft, &tmpl, verify);
+        names::build_directory_entries(&scan, &ordered_ext4_inos, &ext4_to_mft, &tmpl, verify)?;
     let windows_long_paths = names::audit_path_lengths(&entries, &ext4_to_mft)?;
     names::promote_small_files(
         &mut scan,
@@ -165,6 +166,7 @@ pub fn convert_ext4_to_ntfs(
     )?;
     let names::DirectoryEntries {
         verification,
+        rename_count,
         renames: all_renames,
         filenames: inode_fn_values,
         indexes: mut dir_index_items,
@@ -252,6 +254,7 @@ pub fn convert_ext4_to_ntfs(
         free_clusters_after: stats.free_clusters,
         total_clusters: volume_clusters,
         pre_commit_bytes_written: writer.bytes_written,
+        rename_count,
         renames: all_renames,
         windows_long_paths,
         committed: !dry_run,
