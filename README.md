@@ -22,3 +22,12 @@ sudo target/release/btrfs-converter disk.img --to ntfs --commit
 ```
 
 Use a backed-up, unmounted image with enough free space for staging. Omit `--commit` where shown to preview the conversion. Check `--help` for options and review any metadata loss before committing.
+
+## Code layout
+
+- `src/bin/` contains the three commands and their argument parsing.
+- `src/adapters/` contains the compatibility rules for ext4, NTFS, and Btrfs.
+- `src/engine/` runs and verifies conversions.
+- `src/filesystems/` contains low-level filesystem readers and metadata helpers.
+- `src/image/` handles shared image checks, staging, and publication.
+- `tests/` contains the integration, stress, and Windows check scripts.

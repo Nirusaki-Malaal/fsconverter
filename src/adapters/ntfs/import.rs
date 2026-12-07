@@ -3,10 +3,10 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::dos_attributes;
-use crate::filesystem_checks::check_ntfs_shutdown;
-use crate::image_io::LockedSource;
-use crate::ntfs_mount::ReadOnlyMount;
+use crate::filesystems::ntfs::dos_attributes;
+use crate::image::checks::check_ntfs_shutdown;
+use crate::image::io::LockedSource;
+use crate::filesystems::ntfs::mount::ReadOnlyMount;
 
 use super::super::{invalid, Filesystem};
 

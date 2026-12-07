@@ -13,9 +13,9 @@ use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
 
-use crate::ext4::InodeTime;
-use crate::filesystem_checks::read_label;
-use crate::image_io::capture;
+use crate::filesystems::ext4::InodeTime;
+use crate::image::checks::read_label;
+use crate::image::io::capture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filesystem {

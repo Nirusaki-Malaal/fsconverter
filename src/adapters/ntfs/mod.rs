@@ -5,8 +5,9 @@ mod names;
 use std::io;
 use std::path::Path;
 
-use crate::ext4::InodeTime;
-use crate::{filesystem_checks, ntfs_times};
+use crate::filesystems::ext4::InodeTime;
+use crate::image::checks as filesystem_checks;
+use crate::filesystems::ntfs::times as ntfs_times;
 
 pub use export::{plan_ext4_export, plan_mounted_export};
 pub use import::{open_import, Import};

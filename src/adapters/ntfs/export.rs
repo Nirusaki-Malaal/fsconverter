@@ -2,8 +2,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::ext4::{Ext4ScanResult, FsNodeKind, EXT4_ROOT_INO};
-use crate::filesystem_checks::ext4_quota_features;
+use crate::filesystems::ext4::{Ext4ScanResult, FsNodeKind, EXT4_ROOT_INO};
+use crate::image::checks::ext4_quota_features;
 
 use super::super::invalid;
 use super::{loses_posix_permissions, MAX_LINK_NAMES};

@@ -3,9 +3,9 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use crate::ext4::{Ext4Reader, InodeTime};
-use crate::filesystem_checks::{check_ext4, read_ext4_layout, Ext4Layout};
-use crate::image_io::{run_tool, LockedSource};
+use crate::filesystems::ext4::{Ext4Reader, InodeTime};
+use crate::image::checks::{check_ext4, read_ext4_layout, Ext4Layout};
+use crate::image::io::{run_tool, LockedSource};
 
 pub fn check(path: &Path) -> io::Result<()> {
     check_ext4(path)
