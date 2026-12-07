@@ -8,7 +8,8 @@ const PRESERVED: IFlags = IFlags::IMMUTABLE
     .union(IFlags::APPEND)
     .union(IFlags::NOATIME)
     .union(IFlags::NODUMP)
-    .union(IFlags::SYNC);
+    .union(IFlags::SYNC)
+    .union(IFlags::DIRSYNC);
 
 const OPEN_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
@@ -63,12 +64,17 @@ pub fn check_ext4_flags(source: &Path, allow_loss: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn reject_nocow(source: &Path) -> io::Result<()> {
+pub fn check_btrfs_flags(source: &Path, to_ntfs: bool) -> io::Result<()> {
     visit_flags(source, |path, flags| {
         if flags.contains(IFlags::NOCOW) {
             return Err(super::invalid(format!(
                 "Btrfs no-copy-on-write flag (+C) on {:?} cannot be preserved. Pass --allow-lossy-metadata to proceed",
                 path
+            )));
+        }
+        if to_ntfs && flags.contains(IFlags::DIRSYNC) {
+            return Err(super::invalid(format!(
+                "Btrfs directory synchronous-update flag (+D) on {path:?} cannot be preserved on NTFS. Pass --allow-lossy-metadata to proceed"
             )));
         }
         Ok(())

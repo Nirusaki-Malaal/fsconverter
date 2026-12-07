@@ -5,7 +5,10 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use ext4_to_ntfs::filesystem_checks::{check_ntfs_shutdown, read_label};
+use ext4_to_ntfs::filesystem_checks::{
+    check_ext4, check_ntfs_shutdown, ext4_quota_features, read_ext4_ro_compat, read_label,
+    EXT4_RO_COMPAT_QUOTA,
+};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
 use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
@@ -45,6 +48,17 @@ pub fn run(options: Options) -> io::Result<()> {
     }
 
     origin.check(&source.path)?;
+    if origin == Filesystem::Ext4 {
+        if let Some(features) = ext4_quota_features(read_ext4_ro_compat(&source.file)?) {
+            let message = format!("{features} cannot be retained on Btrfs");
+            if !options.allow_lossy_metadata {
+                return Err(invalid(format!(
+                    "{message}. Pass --allow-lossy-metadata to proceed"
+                )));
+            }
+            eprintln!("WARNING: {message}");
+        }
+    }
     if !options.commit {
         match origin {
             Filesystem::Ext4 => {
@@ -144,6 +158,16 @@ fn native_ext4_to_btrfs(
         staged.file().set_len(size)?;
         run_tool(Command::new("resize2fs").arg(staged.path()))?;
     }
+    if read_ext4_ro_compat(&source.file)? & EXT4_RO_COMPAT_QUOTA != 0 {
+        // Native conversion can leave ext4's hidden quota inodes unlinked on Btrfs.
+        // The source preflight already required consent to discard this configuration.
+        run_tool(
+            Command::new("tune2fs")
+                .args(["-O", "^quota"])
+                .arg(staged.path()),
+        )?;
+        check_ext4(staged.path())?;
+    }
     let mut convert = Command::new("btrfs-convert");
     convert.arg("--no-progress");
     if !label.is_empty() {
@@ -173,6 +197,7 @@ fn native_ext4_to_btrfs(
             .set_accessed(original_root.accessed()?)
             .set_modified(original_root.modified()?),
     )?;
+    super::protection::preserve(original.path(), converted.path())?;
     verify_tree(original.path(), converted.path(), true)?;
     converted.close()?;
     original.close()
@@ -225,7 +250,7 @@ fn ntfs_to_btrfs(
 fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
     ensure_no_subvolumes(source)?;
     if !options.allow_lossy_metadata {
-        super::protection::reject_nocow(source)?;
+        super::protection::check_btrfs_flags(source, options.destination == Filesystem::Ntfs)?;
         if options.destination == Filesystem::Ntfs {
             super::reservations::transfer(source, None)?;
         }

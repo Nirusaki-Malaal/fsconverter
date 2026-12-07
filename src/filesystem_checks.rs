@@ -6,6 +6,29 @@ use std::process::Command;
 
 use crate::image_io::{run_tool, LockedSource};
 
+// ext4's read-only compatibility bits for persistent quota metadata.
+pub const EXT4_RO_COMPAT_QUOTA: u32 = 0x0100;
+pub const EXT4_RO_COMPAT_PROJECT: u32 = 0x2000;
+
+pub fn ext4_quota_features(ro_compat: u32) -> Option<&'static str> {
+    if ro_compat & EXT4_RO_COMPAT_PROJECT != 0 {
+        Some("ext4 project IDs, inheritance, and project quota configuration")
+    } else if ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
+        Some("ext4 quota configuration")
+    } else {
+        None
+    }
+}
+
+pub fn read_ext4_ro_compat(file: &File) -> io::Result<u32> {
+    let mut superblock = [0; 1024];
+    file.read_exact_at(&mut superblock, 1024)?;
+    require_clean_ext4_superblock(&superblock)?;
+    let mut ro_compat = [0; 4];
+    ro_compat.copy_from_slice(&superblock[0x64..0x68]);
+    Ok(u32::from_le_bytes(ro_compat))
+}
+
 pub(crate) fn require_clean_ext4_superblock(superblock: &[u8; 1024]) -> io::Result<()> {
     const EXT4_MAGIC: u16 = 0xef53;
     const CLEAN: u16 = 1;

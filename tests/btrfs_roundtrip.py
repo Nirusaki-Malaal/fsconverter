@@ -393,6 +393,58 @@ def metadata_behavior(root, binary):
     print("Verified casefold refusal, inode flags, and exact creation times", flush=True)
 
 
+def project_and_directory_sync(root, binary):
+    forward = binary.with_name("ext4-to-ntfs")
+    project = root / "project-features.img"
+    sparse_image(project, 256)
+    run("mkfs.ext4", "-q", "-b", "4096", "-O", "project,quota", project)
+    with mount(root / "project-source", project, "ext4", writable=True) as src:
+        folder = src / "project"
+        folder.mkdir()
+        run("chattr", "-p", "1234", "+P", folder)
+        (folder / "payload").write_bytes(b"project data")
+        assert run("lsattr", "-pd", folder / "payload").split()[0] == b"1234"
+    before = checksum(project)
+    for commit in ((), ("--commit",)):
+        expect_error(binary, project, "--to", "btrfs", *commit, message=b"ext4 project IDs")
+    expect_error(forward, project, "--commit", message=b"ext4 project IDs")
+    assert checksum(project) == before
+    project_ntfs = root / "project-ntfs.img"
+    run("cp", "--sparse=always", project, project_ntfs)
+    run(forward, project_ntfs, "--commit", "--allow-lossy-metadata", "--verify-data")
+    assert run("ntfscat", project_ntfs, "/project/payload") == b"project data"
+    convert(binary, project, "btrfs", "--allow-lossy-metadata")
+    with mount(root / "project-dest", project, "btrfs") as dest:
+        assert (dest / "project/payload").read_bytes() == b"project data"
+
+    sync = root / "dirsync.img"
+    sparse_image(sync, 256)
+    run("mkfs.ext4", "-q", "-b", "4096", sync)
+    with mount(root / "dirsync-source", sync, "ext4", writable=True) as src:
+        (src / "sync").mkdir()
+        run("chattr", "+D", src / "sync")
+        (src / "sync/payload").write_bytes(b"sync directory")
+    before = checksum(sync)
+    expect_error(forward, sync, "--commit", message=b"inode protection flags")
+    assert checksum(sync) == before
+    convert(binary, sync, "btrfs")
+    with mount(root / "dirsync-btrfs", sync, "btrfs") as dest:
+        assert b"D" in run("lsattr", "-d", dest / "sync").split()[0]
+    before = checksum(sync)
+    for commit in ((), ("--commit",)):
+        expect_error(binary, sync, "--to", "ntfs", *commit, message=b"directory synchronous-update flag")
+    assert checksum(sync) == before
+    sync_ntfs = root / "dirsync-ntfs.img"
+    run("cp", "--sparse=always", sync, sync_ntfs)
+    convert(binary, sync_ntfs, "ntfs", "--allow-lossy-metadata")
+    assert run("ntfscat", sync_ntfs, "/sync/payload") == b"sync directory"
+    convert(binary, sync, "ext4")
+    with mount(root / "dirsync-ext4", sync, "ext4") as dest:
+        assert b"D" in run("lsattr", "-d", dest / "sync").split()[0]
+        assert (dest / "sync/payload").read_bytes() == b"sync directory"
+    print("Verified project quota loss consent and directory synchronous-update flags", flush=True)
+
+
 def preserve_preallocation(root, binary, source_kind, destination_kind):
     root.mkdir()
     mib = 1024**2
@@ -555,6 +607,7 @@ def main():
         ntfs_to_btrfs_timestamps(root, binary)
         preserve_protection_and_empty_directory(root, binary)
         metadata_behavior(root, binary)
+        project_and_directory_sync(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
         publication_failures(root, binary)

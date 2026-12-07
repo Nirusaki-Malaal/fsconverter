@@ -241,6 +241,11 @@ fn convert_image(
         }
     }
     let mut losses = Vec::new();
+    if let Some(features) =
+        ext4_to_ntfs::filesystem_checks::ext4_quota_features(scan.superblock.feature_ro_compat)
+    {
+        losses.push(format!("{features} cannot be retained"));
+    }
     if scan.metadata_loss > 0 {
         losses.push(format!(
             "{} inodes have extended attributes or non-default POSIX ownership, modes, or inode protection flags",
