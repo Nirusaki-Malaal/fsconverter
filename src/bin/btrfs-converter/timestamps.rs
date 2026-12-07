@@ -11,7 +11,7 @@ use ext4_to_ntfs::timestamp_manifest::TimestampManifest;
 
 use ext4_to_ntfs::adapters::Filesystem;
 
-use super::tree_metadata::InodePairs;
+use ext4_to_ntfs::inode_pairs::InodePairs;
 
 fn checked_time(
     seconds: i64,
@@ -114,7 +114,9 @@ pub fn collect(
     let mut links = InodePairs::default();
     visit_source(source, |input, relative| {
         let output = target.join(relative).symlink_metadata()?;
-        if links.record(input, output.ino(), relative)? && carries_times(input, destination) {
+        if links.record(input.ino(), output.ino(), input.is_dir(), relative)?
+            && carries_times(input, destination)
+        {
             let inode = u32::try_from(output.ino()).map_err(io::Error::other)?;
             times.insert(inode, source_times(input, relative, destination)?);
         }

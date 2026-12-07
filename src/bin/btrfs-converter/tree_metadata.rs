@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use ext4_to_ntfs::inode_pairs::InodePairs;
 use rustix::fs::{utimensat, AtFlags, Timespec, Timestamps, CWD};
 
 pub fn restore_posix_times(_: &Path, output: &Path, input: &Metadata) -> io::Result<()> {
@@ -46,33 +46,6 @@ fn has_times(metadata: &Metadata, times: &Timestamps) -> bool {
         && metadata.mtime_nsec() == times.last_modification.tv_nsec as i64
 }
 
-#[derive(Default)]
-pub struct InodePairs {
-    source_to_target: HashMap<u64, u64>,
-    target_to_source: HashMap<u64, u64>,
-}
-
-impl InodePairs {
-    /// Return true on the first path for this inode pair.
-    pub fn record(&mut self, source: &Metadata, target: u64, path: &Path) -> io::Result<bool> {
-        if let Some(&previous) = self.source_to_target.get(&source.ino()) {
-            if previous != target || source.is_dir() {
-                return Err(io::Error::other(format!(
-                    "staged hard-link mapping differs at {path:?}"
-                )));
-            }
-            return Ok(false);
-        }
-        if self.target_to_source.insert(target, source.ino()).is_some() {
-            return Err(io::Error::other(format!(
-                "unrelated source entries share a staged inode at {path:?}"
-            )));
-        }
-        self.source_to_target.insert(source.ino(), target);
-        Ok(true)
-    }
-}
-
 /// Restore metadata that rsync cannot carry exactly and check hard-link identity.
 pub fn restore(
     source: &Path,
@@ -91,7 +64,7 @@ pub fn restore(
         let relative = path.strip_prefix(source).map_err(io::Error::other)?;
         let output = destination.join(relative);
         let target = output.symlink_metadata()?.ino();
-        if !links.record(&input, target, relative)? {
+        if !links.record(input.ino(), target, input.is_dir(), relative)? {
             continue;
         }
         restore_entry(&path, &output, &input)?;

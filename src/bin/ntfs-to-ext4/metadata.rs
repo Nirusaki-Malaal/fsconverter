@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use ext4_to_ntfs::ext4::timestamp_edit::{apply_script, record_timestamps};
 use ext4_to_ntfs::ext4::{Ext4Reader, InodeTimes};
+use ext4_to_ntfs::inode_pairs::InodePairs;
 use ext4_to_ntfs::{dos_attributes, ntfs_times};
 
 const EXT4_ROOT: u32 = 2;
@@ -101,27 +102,18 @@ pub fn copy_and_verify(
     let mut pending = vec![(root.to_path_buf(), EXT4_ROOT)];
     let mut new_times = Vec::new();
     let mut new_attributes = Vec::new();
-    let mut by_source_inode = HashMap::new();
-    let mut by_target_inode = HashMap::new();
+    let mut links = InodePairs::default();
     let mut buffers = Box::new([[0; 65536]; 2]);
 
     while let Some((source_path, inode)) = pending.pop() {
         let metadata = source_path.symlink_metadata()?;
-        let source_ino = metadata.ino();
-        if let Some(previous) = by_source_inode.insert(source_ino, inode) {
-            if inode != previous || metadata.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("ext4 link mapping differs at {}", source_path.display()),
-                ));
-            }
+        if !links.record(
+            metadata.ino(),
+            u64::from(inode),
+            metadata.is_dir(),
+            &source_path,
+        )? {
             continue;
-        }
-        if by_target_inode.insert(inode, source_ino).is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unrelated NTFS entries share an ext4 inode",
-            ));
         }
         if let Some((flags, mode)) = record_dos_attributes(
             &mut commands,

@@ -75,7 +75,7 @@ pub fn check_ext4_flags(source: &Path, allow_loss: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn confirm_loss(message: &str, allow_loss: bool) -> io::Result<()> {
+pub(super) fn confirm_loss(message: &str, allow_loss: bool) -> io::Result<()> {
     if !allow_loss {
         return Err(super::invalid(format!(
             "{message}. Pass --allow-lossy-metadata to proceed"

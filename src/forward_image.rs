@@ -3,11 +3,11 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::Command;
 
 use crate::adapters::{ext4, ntfs};
 use crate::dos_attributes;
-use crate::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
+use crate::image_io::{absolute_filename, copy_image, LockedSource, StagedImage};
+use crate::inode_pairs::InodePairs;
 use crate::ntfs_mount::ReadOnlyMount;
 use crate::ntfs_times;
 use crate::timestamp_manifest::TimestampManifest;
@@ -23,17 +23,7 @@ pub fn commit(
     source.ensure_detached()?;
     ext4::check(&source.path)?;
     let image = StagedImage::new(source.path.clone(), ".ext4-to-ntfs-")?;
-    run_tool(
-        Command::new("cp")
-            .args([
-                "--reflink=auto",
-                "--sparse=always",
-                "--preserve=mode,ownership,xattr",
-                "--",
-            ])
-            .arg(&source.path)
-            .arg(image.path()),
-    )?;
+    copy_image(&source.path, image.path(), true)?;
     image.verify_named_file()?;
     source.verify_unchanged()?;
     let report = convert(image.file(), source.size())?;
@@ -54,26 +44,12 @@ fn verify_ntfs(
     let reader = ext4::open(&source.file, source.size())?;
     let mut mount = ReadOnlyMount::open(image, None)?;
     let mut pending = vec![(mount.path().to_path_buf(), 2)];
-    let mut source_to_target = HashMap::new();
-    let mut target_to_source = HashMap::new();
+    let mut links = InodePairs::default();
     let mut buffers = Box::new([[0; 65536]; 2]);
     while let Some((path, inode)) = pending.pop() {
         let stat = path.symlink_metadata()?;
-        let target = stat.ino();
-        if let Some(previous) = source_to_target.insert(inode, target) {
-            if previous != target || stat.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("NTFS link mapping differs at {}", path.display()),
-                ));
-            }
+        if !links.record(u64::from(inode), stat.ino(), stat.is_dir(), &path)? {
             continue;
-        }
-        if target_to_source.insert(target, inode).is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unrelated ext4 entries share an NTFS record",
-            ));
         }
         if let Some(expected) = timestamps.and_then(|times| times.get(&inode)) {
             let actual = ntfs_times::read(&path)?;

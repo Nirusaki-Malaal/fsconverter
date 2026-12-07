@@ -4,7 +4,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
-use crate::image_io::{run_tool, LockedSource};
+use crate::image_io::{copy_image, run_tool, LockedSource};
 
 // ext4's read-only compatibility bits for persistent quota metadata.
 pub const EXT4_RO_COMPAT_QUOTA: u32 = 0x0100;
@@ -153,12 +153,7 @@ pub fn check_ntfs_shutdown(source: &LockedSource, staged_image: &Path) -> io::Re
             .parent()
             .ok_or_else(|| io::Error::other("missing staging directory"))?,
     )?;
-    run_tool(
-        Command::new("cp")
-            .args(["--reflink=auto", "--sparse=always", "--"])
-            .arg(&source.path)
-            .arg(probe.path()),
-    )?;
+    copy_image(&source.path, probe.path(), false)?;
     source.verify_unchanged()?;
 
     let status = Command::new("ntfs-3g.probe")

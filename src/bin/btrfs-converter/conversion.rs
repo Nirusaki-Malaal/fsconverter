@@ -14,7 +14,9 @@ use ext4_to_ntfs::ext4::{
 use ext4_to_ntfs::filesystem_checks::{
     ext4_quota_features, read_label, Ext4Layout, EXT4_RO_COMPAT_QUOTA,
 };
-use ext4_to_ntfs::image_io::{absolute_filename, capture, run_tool, LockedSource, StagedImage};
+use ext4_to_ntfs::image_io::{
+    absolute_filename, capture, copy_image, run_tool, LockedSource, StagedImage,
+};
 use ext4_to_ntfs::ntfs_conversion::{self, ConversionMode};
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
 use ext4_to_ntfs::timestamp_manifest::TimestampManifest;
@@ -105,7 +107,7 @@ fn prepare(route: Route, source: &LockedSource, size: u64, options: &Options) ->
         Route::NtfsToBtrfs => Ok(Plan::NtfsToBtrfs),
         Route::BtrfsToExt4 | Route::BtrfsToNtfs => {
             if btrfs::has_btrfs_quotas(&source.path)? {
-                confirm_btrfs_loss(
+                super::protection::confirm_loss(
                     "Btrfs quota configuration and limits cannot be retained",
                     options.allow_lossy_metadata,
                 )?;
@@ -126,15 +128,6 @@ fn preview(plan: &Plan, source: &LockedSource, options: &Options) -> io::Result<
             original.close()
         }
     }
-}
-
-fn copy_image(from: &Path, to: &Path) -> io::Result<()> {
-    run_tool(
-        Command::new("cp")
-            .args(["--reflink=auto", "--sparse=always", "--"])
-            .arg(from)
-            .arg(to),
-    )
 }
 
 struct Ext4Plan {
@@ -167,7 +160,7 @@ fn plan_ext4_to_btrfs(source: &LockedSource, size: u64, allow_loss: bool) -> io:
         ));
     }
     if let Some(features) = ext4_quota_features(plan.layout.ro_compat) {
-        confirm_btrfs_loss(
+        super::protection::confirm_loss(
             &format!("{features} cannot be retained on Btrfs"),
             allow_loss,
         )?;
@@ -176,7 +169,7 @@ fn plan_ext4_to_btrfs(source: &LockedSource, size: u64, allow_loss: bool) -> io:
     let mut original = LoopMount::open(&source.path, Filesystem::Ext4, false)?;
     super::protection::check_ext4_flags(original.path(), allow_loss)?;
     if let Some(reason) = copy_reason {
-        confirm_btrfs_loss(
+        super::protection::confirm_loss(
             &format!("{reason}. The copy assigns new creation and inode change times"),
             allow_loss,
         )?;
@@ -201,16 +194,6 @@ fn plan_ext4_to_btrfs(source: &LockedSource, size: u64, allow_loss: bool) -> io:
     }
     original.close()?;
     Ok(plan)
-}
-
-fn confirm_btrfs_loss(message: &str, allowed: bool) -> io::Result<()> {
-    if !allowed {
-        return Err(invalid(format!(
-            "{message}. Pass --allow-lossy-metadata to proceed"
-        )));
-    }
-    eprintln!("WARNING: {message}");
-    Ok(())
 }
 
 fn check_native_recovery_name(root: &Path) -> io::Result<()> {
@@ -261,7 +244,7 @@ fn native_ext4_to_btrfs(
     let Ext4Plan {
         layout, nodesize, ..
     } = plan;
-    copy_image(&source.path, staged.path())?;
+    copy_image(&source.path, staged.path(), false)?;
     staged.verify_named_file()?;
     if size > source.size() {
         staged.file().set_len(size)?;
@@ -448,7 +431,7 @@ fn btrfs_to_other(
         },
         Some(&times),
     )?;
-    copy_image(&work, staged.path())
+    copy_image(&work, staged.path(), false)
 }
 
 fn count_ext4_inodes(root: &Path) -> io::Result<u64> {

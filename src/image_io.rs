@@ -36,6 +36,15 @@ pub fn capture(command: &mut Command) -> io::Result<Output> {
     Ok(result)
 }
 
+pub fn copy_image(from: &Path, to: &Path, preserve_host_attributes: bool) -> io::Result<()> {
+    let mut copy = Command::new("cp");
+    copy.args(["--reflink=auto", "--sparse=always"]);
+    if preserve_host_attributes {
+        copy.arg("--preserve=mode,ownership,xattr");
+    }
+    run_tool(copy.arg("--").arg(from).arg(to))
+}
+
 pub fn absolute_filename(path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
