@@ -532,6 +532,39 @@ def btrfs_quota_and_compression(root, binary):
     print("Verified Btrfs qgroup and simple quota loss consent and compressed data copies", flush=True)
 
 
+def btrfs_large_xattrs(root, binary):
+    image = root / "large-xattrs.img"
+    sparse_image(image, 256)
+    run("mkfs.btrfs", "-q", "-K", "-n", "16384", image)
+    attrs = {"user.large": bytes(range(256)) * 47}
+    medium = {f"user.medium{i}": bytes([i]) * 1500 for i in range(4)}
+    with mount(root / "large-xattrs-source", image, "btrfs", writable=True) as source:
+        path = source / "payload"
+        path.write_bytes(b"payload with attributes")
+        for name, value in attrs.items():
+            os.setxattr(path, name, value)
+        os.link(path, source / "alias")
+        (source / "medium").touch()
+        for name, value in medium.items():
+            os.setxattr(source / "medium", name, value)
+
+    ntfs = root / "large-xattrs-ntfs.img"
+    run("cp", "--sparse=always", image, ntfs)
+    before = checksum(ntfs)
+    expect_error(binary, ntfs, "--to", "ntfs", "--commit", message=b"extended attributes")
+    assert checksum(ntfs) == before
+    convert(binary, ntfs, "ntfs", "--allow-lossy-metadata")
+    assert run("ntfscat", ntfs, "/payload") == b"payload with attributes"
+
+    convert(binary, image, "ext4")
+    with mount(root / "large-xattrs-ext4", image, "ext4") as dest:
+        assert (dest / "payload").read_bytes() == b"payload with attributes"
+        assert (dest / "payload").stat().st_ino == (dest / "alias").stat().st_ino
+        assert {key: os.getxattr(dest / "alias", key) for key in attrs} == attrs
+        assert {key: os.getxattr(dest / "medium", key) for key in medium} == medium
+    print("Verified large and aggregate Btrfs xattrs through ext4 staging", flush=True)
+
+
 def preserve_preallocation(root, binary, source_kind, destination_kind):
     root.mkdir()
     mib = 1024**2
@@ -697,6 +730,7 @@ def main():
         project_and_directory_sync(root, binary)
         verity_loss_guard(root, binary)
         btrfs_quota_and_compression(root, binary)
+        btrfs_large_xattrs(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
         publication_failures(root, binary)

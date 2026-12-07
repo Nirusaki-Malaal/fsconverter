@@ -1,10 +1,13 @@
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
+use ext4_to_ntfs::ext4::BLOCK_SIZE;
 use ext4_to_ntfs::filesystem_checks::{
     check_ext4, check_ntfs_shutdown, ext4_quota_features, read_ext4_ro_compat, read_label,
     EXT4_RO_COMPAT_QUOTA,
@@ -309,19 +312,44 @@ fn btrfs_to_other(
     copy_image(&work, staged.path())
 }
 
-fn count_entries(root: &Path) -> io::Result<u64> {
-    let mut directories = vec![root.to_path_buf()];
-    let mut count = 1u64;
-    while let Some(directory) = directories.pop() {
-        for entry in directory.read_dir()? {
-            let entry = entry?;
-            count += 1;
-            if entry.file_type()?.is_dir() {
-                directories.push(entry.path());
+fn count_ext4_inodes(root: &Path) -> io::Result<u64> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = HashSet::new();
+    let mut count = 0u64;
+    while let Some(path) = pending.pop() {
+        let metadata = path.symlink_metadata()?;
+        if !seen.insert(metadata.ino()) {
+            continue;
+        }
+        count += 1;
+        if metadata.is_dir() {
+            for entry in path.read_dir()? {
+                pending.push(entry?.path());
             }
         }
+        count += external_xattr_inode_budget(&path)?;
     }
     Ok(count)
+}
+
+fn external_xattr_inode_budget(path: &Path) -> io::Result<u64> {
+    let mut estimated_bytes = 0;
+    let mut nonempty_values = 0;
+    for name in xattr::list(path)? {
+        if name == "btrfs.compression" {
+            continue;
+        }
+        let length = xattr::get(path, &name)?.map_or(0, |value| value.len());
+        estimated_bytes += 24 + name.as_encoded_bytes().len() + length;
+        nonempty_values += u64::from(length != 0);
+    }
+    // A crowded attribute block can spill individual values into separate
+    // inodes. Reserve room for all values if they approach the block limit.
+    Ok(if estimated_bytes >= BLOCK_SIZE as usize / 2 {
+        nonempty_values
+    } else {
+        0
+    })
 }
 
 fn populate_ext4(
@@ -331,10 +359,21 @@ fn populate_ext4(
     label: &str,
     preserve_reservations: bool,
 ) -> io::Result<()> {
-    let inodes = (count_entries(source)? + 128).max(size / 16384);
+    let inodes = (count_ext4_inodes(source)? + 128).max(size / 16384);
     let mut cmd = Command::new("mkfs.ext4");
-    cmd.args(["-q", "-b", "4096", "-m", "0", "-E", "nodiscard", "-N"])
-        .arg(inodes.to_string());
+    cmd.args([
+        "-q",
+        "-b",
+        "4096",
+        "-m",
+        "0",
+        "-O",
+        "ea_inode",
+        "-E",
+        "nodiscard",
+        "-N",
+    ])
+    .arg(inodes.to_string());
     if !label.is_empty() {
         cmd.arg("-L").arg(label);
     }
