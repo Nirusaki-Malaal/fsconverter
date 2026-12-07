@@ -1,8 +1,6 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use crate::dos_attributes;
@@ -95,45 +93,4 @@ pub fn check_tree(root: &Path, destination: TreeDestination) -> io::Result<u64> 
         }
     }
     Ok(count)
-}
-
-// The imported Linux mode enforces the Windows read-only bit on regular
-// files. The xattr retains the DOS flags for a later conversion back to NTFS.
-pub fn apply_dos_attributes(source: &Path, destination: &Path) -> io::Result<()> {
-    let mut pending = vec![source.to_owned()];
-    let mut seen = HashSet::new();
-    while let Some(path) = pending.pop() {
-        let input = path.symlink_metadata()?;
-        if input.is_dir() {
-            for entry in path.read_dir()? {
-                pending.push(entry?.path());
-            }
-        }
-        if !seen.insert(input.ino()) {
-            continue;
-        }
-        let flags = dos_attributes::read_import_flags(&path)?;
-        if flags == 0 {
-            continue;
-        }
-        let relative = path.strip_prefix(source).map_err(io::Error::other)?;
-        let output = destination.join(relative);
-        let encoded = dos_attributes::encode(flags);
-        xattr::set(&output, dos_attributes::XATTR, encoded.as_bytes())?;
-        if input.is_file() && flags & dos_attributes::READ_ONLY != 0 {
-            let mode = output.symlink_metadata()?.permissions().mode();
-            fs::set_permissions(&output, fs::Permissions::from_mode(mode & !0o222))?;
-            if output.symlink_metadata()?.permissions().mode() & 0o222 != 0 {
-                return Err(io::Error::other(format!(
-                    "read-only mode was not set on {relative:?}"
-                )));
-            }
-        }
-        if xattr::get(&output, dos_attributes::XATTR)?.as_deref() != Some(encoded.as_bytes()) {
-            return Err(io::Error::other(format!(
-                "DOS attributes differ on {relative:?}"
-            )));
-        }
-    }
-    Ok(())
 }

@@ -3,6 +3,7 @@
 mod conversion;
 mod filesystem;
 mod mount;
+mod ntfs_import;
 mod protection;
 mod reservations;
 mod timestamps;

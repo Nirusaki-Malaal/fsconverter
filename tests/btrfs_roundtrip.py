@@ -187,6 +187,33 @@ def ntfs_cases(root, binary):
     print("Verified case-sensitive NTFS extraction and refusal of streams, subvolumes, and multi-device images", flush=True)
 
 
+def ntfs_to_btrfs_timestamps(root, binary):
+    image = root / "ntfs-times.img"
+    make_ntfs(image, root / "ntfs-times-format", {"original": b"timestamp fixture"})
+    mnt = root / "ntfs-times-source"
+    mnt.mkdir()
+    times = (1_700_000_000_123_456_700, 1_700_000_000_987_654_300)
+    run("ntfs-3g", "-o", "special_files=interix", image, mnt)
+    try:
+        (mnt / "folder").mkdir()
+        (mnt / "link").symlink_to("original")
+        os.link(mnt / "original", mnt / "alias")
+        for name in ("original", "folder", "link"):
+            os.utime(mnt / name, ns=times, follow_symlinks=False)
+            info = (mnt / name).lstat()
+            assert (info.st_atime_ns, info.st_mtime_ns) == times
+    finally:
+        run("fusermount3", "-u", mnt)
+    convert(binary, image, "btrfs", "--allow-lossy-metadata")
+    with mount(root / "ntfs-times-destination", image, "btrfs") as dest:
+        for name in ("original", "alias", "folder", "link"):
+            info = (dest / name).lstat()
+            assert (info.st_atime_ns, info.st_mtime_ns) == times
+        assert (dest / "original").stat().st_ino == (dest / "alias").stat().st_ino
+        assert (dest / "link").readlink() == Path("original")
+    print("Verified NTFS access and modification time precision on Btrfs", flush=True)
+
+
 def ntfs_dos_attributes(root, binary):
     source = root / "dos-attributes.img"
     make_ntfs(source, root / "dos-format", {"report": b"read-only payload"})
@@ -525,6 +552,7 @@ def main():
         ext4_round_trip(root, binary, args.files)
         ntfs_cases(root, binary)
         ntfs_dos_attributes(root, binary)
+        ntfs_to_btrfs_timestamps(root, binary)
         preserve_protection_and_empty_directory(root, binary)
         metadata_behavior(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")

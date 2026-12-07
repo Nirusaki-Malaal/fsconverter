@@ -8,7 +8,7 @@ use std::process::Command;
 use ext4_to_ntfs::filesystem_checks::{check_ntfs_shutdown, read_label};
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
-use ext4_to_ntfs::ntfs_tree::{apply_dos_attributes, check_tree, TreeDestination};
+use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
 
 use super::filesystem::{capture, ensure_no_subvolumes, Filesystem};
 use super::mount::LoopMount;
@@ -217,7 +217,7 @@ fn ntfs_to_btrfs(
     run_tool(mkfs.arg(staged.path()))?;
     let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
     copy_tree(original.path(), converted.path(), false)?;
-    apply_dos_attributes(original.path(), converted.path())?;
+    super::ntfs_import::restore_metadata(original.path(), converted.path())?;
     converted.close()?;
     original.close()
 }
