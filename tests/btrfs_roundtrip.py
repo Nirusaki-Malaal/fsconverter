@@ -830,6 +830,45 @@ def preserve_preallocation(root, binary, source_kind, destination_kind):
     print(f"Verified {source_kind} to {destination_kind} preallocation and {source_kind} to NTFS loss consent", flush=True)
 
 
+def btrfs_ntfs_metadata_preflight(root, binary):
+    image = root / "ntfs-export-preflight.img"
+    sparse_image(image, 256)
+    run("mkfs.btrfs", "-q", "-K", image)
+    with mount(root / "ntfs-export-preflight-source", image, "btrfs", writable=True) as src:
+        for name in ("mode", "owner", "xattr", "acl", "flags"):
+            (src / name).write_bytes(name.encode())
+        (src / "mode").chmod(0o750)
+        os.chown(src / "owner", 12345, 12345)
+        os.setxattr(src / "xattr", "user.fixture", b"value")
+        os.link(src / "xattr", src / "alias")
+        run("setfacl", "-m", "u:12345:r--", src / "acl")
+        run("chattr", "+S", src / "flags")
+        (src / "lost+found").mkdir(mode=0o700)
+    before = checksum(image)
+    for args in ((), ("--commit",)):
+        expect_error(binary, image, "--to", "ntfs", *args,
+                     message=b"5 inodes have extended attributes or non-default POSIX")
+    assert checksum(image) == before
+    run(binary, image, "--to", "ntfs", "--allow-lossy-metadata")
+    convert(binary, image, "ntfs", "--allow-lossy-metadata")
+    assert run("ntfscat", image, "/alias") == b"xattr"
+
+    image = root / "ntfs-export-link-limit.img"
+    sparse_image(image, 256)
+    run("mkfs.btrfs", "-q", "-K", image)
+    with mount(root / "ntfs-export-link-limit-source", image, "btrfs", writable=True) as src:
+        (src / "original").write_bytes(b"links")
+        for index in range(1024):
+            os.link(src / "original", src / f"link-{index}")
+        assert (src / "original").stat().st_nlink == 1025
+    before = checksum(image)
+    for args in ((), ("--commit",)):
+        expect_error(binary, image, "--to", "ntfs", *args,
+                     message=b"exceeds the NTFS hard-link limit of 1024")
+    assert checksum(image) == before
+    print("Verified Btrfs preflight for POSIX metadata loss and NTFS hard-link limits", flush=True)
+
+
 def ntfs_filename_boundaries(root, binary):
     payload = b"filename boundary"
     data_file = root / "filename-payload"
@@ -1051,6 +1090,7 @@ def main():
         ext4_copy_only_layouts(root, binary)
         preserve_preallocation(root / "btrfs-reservations", binary, "btrfs", "ext4")
         preserve_preallocation(root / "ext4-reservations", binary, "ext4", "btrfs")
+        btrfs_ntfs_metadata_preflight(root, binary)
         ntfs_filename_boundaries(root, binary)
         verify_staged_link_identity(root, binary)
         publication_failures(root, binary)

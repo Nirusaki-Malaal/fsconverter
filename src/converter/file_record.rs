@@ -12,7 +12,7 @@ use crate::ntfs_format::{
 use super::disk::SafeDiskWriter;
 
 type Record = [u8; MFT_RECORD_SIZE];
-const MAX_LINK_NAMES: usize = 1024;
+use ext4_to_ntfs::ntfs_tree::MAX_LINK_NAMES;
 const ATTR_SPACE: usize = MFT_RECORD_SIZE - MFT_ATTRS_OFFSET - MFT_END_ATTR_SIZE;
 
 pub(super) struct FileData<'a> {
@@ -169,7 +169,7 @@ pub(super) fn write_record(
     names: &[Vec<u8>],
     data: FileData<'_>,
 ) -> io::Result<FileRecordStats> {
-    if names.len() > MAX_LINK_NAMES {
+    if names.len() as u64 > MAX_LINK_NAMES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(

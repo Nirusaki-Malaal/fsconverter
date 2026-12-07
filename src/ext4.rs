@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 
 use crate::bitmap::BitSet;
 use crate::filesystem_checks::require_clean_ext4_superblock;
+use crate::ntfs_tree::loses_posix_permissions;
 
 mod dos_xattr;
 mod inode_metadata;
@@ -1114,19 +1115,19 @@ impl<'a> Ext4Reader<'a> {
         let metadata_loss = nodes
             .iter()
             .filter(|&(&inode, node)| {
-                let expected_mode = match node.kind {
-                    FsNodeKind::Dir { .. } => 0o755,
-                    FsNodeKind::File { .. } => 0o644,
+                let directory = match node.kind {
+                    FsNodeKind::Dir { .. } => true,
+                    FsNodeKind::File { .. } => false,
                     FsNodeKind::Symlink => return false,
                 };
                 let meta = node.metadata;
-                let recovery_mode = Some(inode) == recovery_inode
-                    && matches!(node.kind, FsNodeKind::Dir { .. })
-                    && meta.mode == 0o700;
-                (meta.mode != expected_mode && !recovery_mode)
-                    || meta.uid != 0
-                    || meta.gid != 0
-                    || meta.xattrs
+                loses_posix_permissions(
+                    meta.mode,
+                    meta.uid,
+                    meta.gid,
+                    directory,
+                    Some(inode) == recovery_inode,
+                ) || meta.xattrs
                     || meta.nonportable_flags
             })
             .count();

@@ -17,7 +17,7 @@ use ext4_to_ntfs::filesystem_checks::{
 };
 use ext4_to_ntfs::image_io::{absolute_filename, run_tool, LockedSource, StagedImage};
 use ext4_to_ntfs::ntfs_mount::ReadOnlyMount;
-use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination};
+use ext4_to_ntfs::ntfs_tree::{check_tree, TreeDestination, MAX_LINK_NAMES};
 
 use super::filesystem::{capture, ensure_no_subvolumes, has_btrfs_quotas, Filesystem};
 use super::mount::LoopMount;
@@ -431,6 +431,12 @@ fn check_ntfs_export_entries(root: &Path, allow_skipped: bool) -> io::Result<()>
                 skipped_links += 1;
             } else if !kind.is_file() {
                 skipped_special += 1;
+            } else if entry.metadata()?.nlink() > MAX_LINK_NAMES {
+                let path = entry.path();
+                let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+                return Err(invalid(format!(
+                    "{relative:?} exceeds the NTFS hard-link limit of {MAX_LINK_NAMES}"
+                )));
             }
         }
     }

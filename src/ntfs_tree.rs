@@ -5,6 +5,21 @@ use std::path::Path;
 
 use crate::dos_attributes;
 
+pub const MAX_LINK_NAMES: u64 = 1024;
+
+/// Whether the NTFS writer would lose the Linux mode or ownership.
+pub fn loses_posix_permissions(
+    mode: u16,
+    uid: u32,
+    gid: u32,
+    directory: bool,
+    recovery: bool,
+) -> bool {
+    let expected = if directory { 0o755 } else { 0o644 };
+    let recovery_mode = directory && recovery && mode == 0o700;
+    (mode != expected && !recovery_mode) || uid != 0 || gid != 0
+}
+
 fn input_error(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
