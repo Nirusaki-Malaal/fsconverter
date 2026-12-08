@@ -29,7 +29,11 @@ fn checked_time(
     Ok(time)
 }
 
-fn source_times(input: &Metadata, path: &Path, destination: Filesystem) -> io::Result<InodeTimes> {
+pub(super) fn source_times(
+    input: &Metadata,
+    path: &Path,
+    destination: Filesystem,
+) -> io::Result<InodeTimes> {
     let created = input.created().map_err(|err| {
         io::Error::new(
             err.kind(),

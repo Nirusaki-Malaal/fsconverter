@@ -545,6 +545,7 @@ fn killed_conversion_child() {
         Ok("ntfs-btrfs-mid-merge") => {
             partition_conversion::ntfs_to_btrfs(&partition, true).unwrap()
         }
+        Ok("btrfs-ntfs-mid-merge") => partition_conversion::btrfs_to_ntfs(&partition).unwrap(),
         _ => partition_conversion::ext4_to_btrfs(&partition).unwrap(),
     }
 }
@@ -559,6 +560,7 @@ fn killed_conversion_recovers_after_kernel_claims_are_released() {
     check_process_interruption("ntfs-trailer");
     check_process_interruption("ntfs-source-mid-merge");
     check_process_interruption("ntfs-btrfs-mid-merge");
+    check_process_interruption("btrfs-ntfs-mid-merge");
 }
 
 fn check_process_interruption(phase: &str) {
@@ -573,7 +575,7 @@ fn check_process_interruption(phase: &str) {
     std::fs::create_dir(&tree).unwrap();
     let payload = b"durable across SIGKILL";
     std::fs::write(tree.join("payload"), payload).unwrap();
-    if phase == "ext4-mid-merge" {
+    if matches!(phase, "ext4-mid-merge" | "btrfs-ntfs-mid-merge") {
         checked(
             Command::new("mkfs.btrfs")
                 .args([
@@ -780,7 +782,7 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
         partition_conversion::recover(&partition).unwrap(),
         RecoveryOutcome::NothingPending
     );
-    if phase == "ntfs-trailer" {
+    if matches!(phase, "ntfs-trailer" | "btrfs-ntfs-mid-merge") {
         Filesystem::Ntfs.check(&partition).unwrap();
         assert_eq!(
             checked(Command::new("ntfscat").arg(&partition).arg("/payload")),
@@ -893,6 +895,55 @@ fn ntfs_to_btrfs_partition_preserves_data_and_boundaries() {
         .read_exact_at(&mut trailer, 256 * MIB - 512)
         .unwrap();
     assert_eq!(trailer, [0; 512]);
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper, ntfs-3g and btrfs-progs"]
+fn btrfs_to_ntfs_partition_preserves_data_and_link_identity() {
+    use ext4_to_ntfs::image::partition_conversion;
+
+    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let payload = vec![0x5a; 4 * MIB as usize];
+    std::fs::write(tree.join("payload"), &payload).unwrap();
+    std::fs::hard_link(tree.join("payload"), tree.join("alias")).unwrap();
+    xattr::set(
+        tree.join("payload"),
+        "user.ntfs.dos_attributes",
+        b"00000002",
+    )
+    .unwrap();
+    checked(
+        Command::new("mkfs.btrfs")
+            .args([
+                "-q",
+                "-K",
+                "--mixed",
+                "--byte-count",
+                "134217728",
+                "--rootdir",
+            ])
+            .arg(tree)
+            .arg(&partition),
+    );
+    partition_conversion::btrfs_to_ntfs(&partition).unwrap();
+    assert!(status(&partition).contains("Recorded conversion from btrfs to ntfs is complete"));
+    assert_eq!(Filesystem::detect(&partition).unwrap(), Filesystem::Ntfs);
+    Filesystem::Ntfs.check(&partition).unwrap();
+    assert_eq!(
+        checked(Command::new("ntfscat").arg(&partition).arg("/payload")),
+        payload
+    );
+    assert_eq!(
+        checked(Command::new("ntfscat").arg(&partition).arg("/alias")),
+        payload
+    );
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table

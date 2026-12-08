@@ -2,7 +2,7 @@ use std::io;
 
 use crate::metadata::{InodeTime, InodeTimes, PosixMetadata};
 
-use super::{i32_le, u16_le, u32_le, EXT4_XATTR_INDEX_SYSTEM, EXT4_XATTR_MAGIC};
+use super::{i32_le, u16_le, u32_le};
 
 impl InodeTime {
     pub fn fits_ext4(self) -> bool {
@@ -60,43 +60,17 @@ pub(super) fn read_times(raw: &[u8]) -> io::Result<InodeTimes> {
     })
 }
 
-pub(super) fn read_posix_metadata(raw: &[u8]) -> io::Result<PosixMetadata> {
-    let end = inode_extra_end(raw)?;
-    let external = u32_le(raw, 0x68) != 0 || u16_le(raw, 0x76) != 0;
-    Ok(PosixMetadata {
+pub(super) fn read_posix_metadata(raw: &[u8], xattrs: bool) -> PosixMetadata {
+    PosixMetadata {
         mode: u16_le(raw, 0) & 0o7777,
         uid: u32::from(u16_le(raw, 0x02)) | (u32::from(u16_le(raw, 0x78)) << 16),
         gid: u32::from(u16_le(raw, 0x18)) | (u32::from(u16_le(raw, 0x7a)) << 16),
-        xattrs: external || has_inline_xattr(raw, end)?,
+        xattrs,
         // Synchronous updates, immutable, append-only, no-dump, no-atime, journal-data, and dirsync.
         nonportable_flags: u32_le(raw, 0x20)
             & (0x08 | 0x10 | 0x20 | 0x40 | 0x80 | 0x4000 | 0x1_0000)
             != 0,
-    })
-}
-
-fn has_inline_xattr(raw: &[u8], header: usize) -> io::Result<bool> {
-    if header + 4 > raw.len() || u32_le(raw, header) != EXT4_XATTR_MAGIC {
-        return Ok(false);
     }
-    let mut entries = &raw[header + 4..];
-    while entries.len() >= 4 && u32_le(entries, 0) != 0 {
-        let name_end = 16 + usize::from(entries[0]);
-        let next = (name_end + 3) & !3;
-        let name = entries.get(16..name_end).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid ext4 inode xattr entry")
-        })?;
-        if entries[1] != EXT4_XATTR_INDEX_SYSTEM || name != b"data" {
-            return Ok(true);
-        }
-        entries = entries.get(next..).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated ext4 inode xattr entry",
-            )
-        })?;
-    }
-    Ok(false)
 }
 
 #[cfg(test)]

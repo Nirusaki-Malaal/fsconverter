@@ -101,22 +101,54 @@ pub(crate) fn stage_partition(source: &Path, snapshot: &Path, start_sector: u64)
         ));
     }
     let reader = ext4_adapter::open(&original, size)?;
-    let result = convert_image(
-        &staged,
+    let result = convert_partition_snapshot(&staged, size, start_sector, snapshot, "", None)?;
+    ntfs::check(snapshot)?;
+    staging::verify_ntfs(&reader, snapshot, &result.verification, None)
+}
+
+fn convert_partition_snapshot(
+    staged: &File,
+    size: u64,
+    start_sector: u64,
+    snapshot: &Path,
+    label: &str,
+    timestamps: Option<&TimestampManifest>,
+) -> io::Result<ConversionReport> {
+    convert_image(
+        staged,
         size,
         start_sector,
         snapshot,
-        "",
-        Path::new(DEFAULT_TEMP_DIR),
+        label,
+        Path::new("/dev/shm"),
         ConversionMode::Commit {
             allow_skipped: false,
             allow_lossy_metadata: false,
             verify_data: true,
         },
-        None,
+        timestamps,
+    )
+}
+
+/// Convert the intermediate ext4 tree that was built inside the snapshot.
+pub(crate) fn stage_btrfs_export(
+    snapshot: &Path,
+    size: u64,
+    start_sector: u64,
+    label: &str,
+    timestamps: &TimestampManifest,
+) -> io::Result<()> {
+    ext4_adapter::check(snapshot)?;
+    let staged = File::options().read(true).write(true).open(snapshot)?;
+    convert_partition_snapshot(
+        &staged,
+        size,
+        start_sector,
+        snapshot,
+        label,
+        Some(timestamps),
     )?;
-    ntfs::check(snapshot)?;
-    staging::verify_ntfs(&reader, snapshot, &result.verification, None)
+    ntfs::check(snapshot)
 }
 
 fn format_mib(bytes: u64) -> String {

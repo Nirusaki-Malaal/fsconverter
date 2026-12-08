@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::adapters::ntfs::ExportPlan;
+use crate::filesystems::ntfs::dos_attributes;
 use crate::metadata::{PosixEntry, PosixMetadata};
 
 use rustix::fs::{ioctl_getflags, ioctl_setflags, open, IFlags, Mode, OFlags};
@@ -142,6 +143,7 @@ fn has_exported_xattrs(path: &Path) -> io::Result<bool> {
     Ok(xattr::list(path)?.any(|name| {
         let bytes = name.as_encoded_bytes();
         bytes != b"btrfs.compression"
+            && bytes != dos_attributes::XATTR.as_bytes()
             && (!bytes.starts_with(b"system.")
                 || matches!(
                     bytes,

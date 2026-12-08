@@ -33,6 +33,10 @@ pub fn btrfs_to_ext4(path: &Path) -> io::Result<()> {
     convert_partition(path, Filesystem::Btrfs, Filesystem::Ext4)
 }
 
+pub fn btrfs_to_ntfs(path: &Path) -> io::Result<()> {
+    convert_partition(path, Filesystem::Btrfs, Filesystem::Ntfs)
+}
+
 /// Import files and supported metadata with default Linux ownership and modes.
 pub fn ntfs_to_ext4(path: &Path, allow_windows_metadata_loss: bool) -> io::Result<()> {
     if !allow_windows_metadata_loss {
@@ -88,6 +92,9 @@ fn convert_partition(path: &Path, source: Filesystem, destination: Filesystem) -
                 ntfs_engine::stage_partition(view, snapshot, start_sector)
             }
             (Filesystem::Btrfs, Filesystem::Ext4) => btrfs::stage_btrfs_to_ext4(view, snapshot),
+            (Filesystem::Btrfs, Filesystem::Ntfs) => {
+                btrfs::stage_btrfs_to_ntfs(view, snapshot, start_sector)
+            }
             (Filesystem::Ntfs, Filesystem::Ext4) => ext4_engine::stage_partition(view, snapshot),
             (Filesystem::Ntfs, Filesystem::Btrfs) => btrfs::stage_ntfs_to_btrfs(view, snapshot),
             _ => Err(io::Error::new(
@@ -125,7 +132,7 @@ pub fn recover(path: &Path) -> io::Result<RecoveryOutcome> {
     if !matches!(
         (tx.source, tx.destination),
         (Filesystem::Ext4, Filesystem::Btrfs | Filesystem::Ntfs)
-            | (Filesystem::Btrfs, Filesystem::Ext4)
+            | (Filesystem::Btrfs, Filesystem::Ext4 | Filesystem::Ntfs)
             | (Filesystem::Ntfs, Filesystem::Ext4 | Filesystem::Btrfs)
     ) {
         return Err(io::Error::new(

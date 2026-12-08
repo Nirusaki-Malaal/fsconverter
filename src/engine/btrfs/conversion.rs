@@ -15,6 +15,7 @@ use crate::filesystems::ext4::{
 };
 use crate::filesystems::ntfs::mount::ReadOnlyMount;
 use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
+use crate::filesystems::ntfs::{dos_attributes, times as ntfs_times};
 use crate::image::checks::{ext4_quota_features, read_label, Ext4Layout, EXT4_RO_COMPAT_QUOTA};
 use crate::image::io::{
     absolute_filename, capture, copy_image, run_tool, LockedSource, StagedImage,
@@ -439,6 +440,23 @@ pub(crate) fn stage_ntfs_to_btrfs(source: &Path, snapshot: &Path) -> io::Result<
 }
 
 pub(crate) fn stage_btrfs_to_ext4(source: &Path, snapshot: &Path) -> io::Result<()> {
+    stage_btrfs_export(source, snapshot, Filesystem::Ext4, 0)
+}
+
+pub(crate) fn stage_btrfs_to_ntfs(
+    source: &Path,
+    snapshot: &Path,
+    start_sector: u64,
+) -> io::Result<()> {
+    stage_btrfs_export(source, snapshot, Filesystem::Ntfs, start_sector)
+}
+
+fn stage_btrfs_export(
+    source: &Path,
+    snapshot: &Path,
+    destination: Filesystem,
+    start_sector: u64,
+) -> io::Result<()> {
     let origin = source.metadata()?;
     let target = snapshot.metadata()?;
     if !origin.file_type().is_block_device()
@@ -461,9 +479,13 @@ pub(crate) fn stage_btrfs_to_ext4(source: &Path, snapshot: &Path) -> io::Result<
         ));
     }
     let label = read_label(source)?;
-    Filesystem::Ext4.validate_label(&label)?;
+    let label = match destination {
+        Filesystem::Ntfs => ntfs::export_label("", &label),
+        _ => &label,
+    };
+    destination.validate_label(label)?;
     let mut original = LoopMount::open_device(source, Filesystem::Btrfs, false)?;
-    check_export_tree(original.path(), Filesystem::Ext4, false, false)?;
+    check_export_tree(original.path(), destination, false, false)?;
 
     // Remove the old signatures from the snapshot only. Otherwise the
     // formatter could refuse it or leave the output ambiguous to probing.
@@ -479,16 +501,78 @@ pub(crate) fn stage_btrfs_to_ext4(source: &Path, snapshot: &Path) -> io::Result<
         }
     }
     staged.sync_all()?;
-    let times = populate_ext4(original.path(), snapshot, size, &label, Filesystem::Ext4)?;
-    super::timestamps::apply(snapshot, &times)?;
+    let intermediate_label = if destination == Filesystem::Ext4 {
+        label
+    } else {
+        ""
+    };
+    let times = populate_ext4(
+        original.path(),
+        snapshot,
+        size,
+        intermediate_label,
+        destination,
+    )?;
+    if destination == Filesystem::Ntfs {
+        ext4_to_ntfs::stage_btrfs_export(snapshot, size, start_sector, label, &times)?;
+        let mut converted = ReadOnlyMount::open(snapshot, None)?;
+        verify_ntfs_export(original.path(), converted.path())?;
+        converted.close()?;
+    } else {
+        super::timestamps::apply(snapshot, &times)?;
+    }
     original.close()?;
-    if Filesystem::detect(snapshot)? != Filesystem::Ext4 {
+    if Filesystem::detect(snapshot)? != destination {
+        return Err(invalid(format!(
+            "snapshot does not contain an unambiguous {destination} filesystem"
+        )));
+    }
+    destination.check_output_label(snapshot, label)?;
+    destination.check(snapshot)
+}
+
+fn verify_ntfs_export(source: &Path, destination: &Path) -> io::Result<()> {
+    let result = capture(
+        Command::new("rsync")
+            .args(["-rHnc", "--delete", "--itemize-changes", "--"])
+            .arg(trailing_slash(source))
+            .arg(trailing_slash(destination)),
+    )?;
+    if !result.stdout.is_empty() {
         return Err(invalid(
-            "snapshot does not contain an unambiguous ext4 filesystem",
+            "staged NTFS directory tree or file contents differ",
         ));
     }
-    Filesystem::Ext4.check_output_label(snapshot, &label)?;
-    Filesystem::Ext4.check(snapshot)
+    super::tree_metadata::restore(source, destination, |path, output, input| {
+        let wanted = super::timestamps::source_times(input, path, Filesystem::Ntfs)?;
+        let actual = ntfs_times::read(output)?;
+        if [
+            wanted.created,
+            wanted.accessed,
+            wanted.modified,
+            wanted.changed,
+        ]
+        .map(ntfs_times::at_ntfs_precision)
+            != [
+                actual.created,
+                actual.accessed,
+                actual.modified,
+                actual.changed,
+            ]
+        {
+            return Err(invalid(format!(
+                "staged NTFS timestamps differ on {path:?}"
+            )));
+        }
+        if let Some(flags) = xattr::get(path, dos_attributes::XATTR)? {
+            if dos_attributes::decode(&flags)? != dos_attributes::read_import_flags(output)? {
+                return Err(invalid(format!(
+                    "staged NTFS DOS attributes differ on {path:?}"
+                )));
+            }
+        }
+        Ok(())
+    })
 }
 
 fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {

@@ -876,26 +876,32 @@ impl<'a> Ext4Reader<'a> {
         self.read_dir_entries(&raw, u64::from(u32_le(&raw, 4)))
     }
 
-    fn read_dos_attributes(&self, raw: &[u8]) -> io::Result<u32> {
+    fn read_attributes(&self, raw: &[u8]) -> io::Result<dos_xattr::Attributes> {
         let inline = dos_xattr::inline(raw, inode_extra_end(raw)?)?;
         let block = u64::from(u32_le(raw, 0x68)) | (u64::from(u16_le(raw, 0x76)) << 32);
         if block == 0 {
-            return Ok(inline.unwrap_or(0));
+            return Ok(inline);
         }
         let mut bytes = [0; 4096];
         self.read_block(block, &mut bytes)?;
         let external = dos_xattr::external(&bytes)?;
-        if inline.is_some() && external.is_some() {
+        if inline.dos.is_some() && external.dos.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "duplicate ext4 DOS attributes",
             ));
         }
-        Ok(inline.or(external).unwrap_or(0))
+        Ok(dos_xattr::Attributes {
+            dos: inline.dos.or(external.dos),
+            other: inline.other || external.other,
+        })
     }
 
     pub fn inode_dos_attributes(&self, inode: u32) -> io::Result<u32> {
-        self.read_dos_attributes(&self.read_inode_raw(inode)?)
+        Ok(self
+            .read_attributes(&self.read_inode_raw(inode)?)?
+            .dos
+            .unwrap_or(0))
     }
 
     pub fn inode_mode(&self, inode: u32) -> io::Result<u16> {
@@ -1071,6 +1077,7 @@ impl<'a> Ext4Reader<'a> {
                 }
             };
 
+            let attributes = self.read_attributes(&raw)?;
             nodes.insert(
                 ino,
                 FsNode {
@@ -1079,8 +1086,8 @@ impl<'a> Ext4Reader<'a> {
                     ctime: times.changed,
                     crtime: times.created,
                     kind,
-                    metadata: read_posix_metadata(&raw)?,
-                    dos_attributes: self.read_dos_attributes(&raw)?,
+                    metadata: read_posix_metadata(&raw, attributes.other),
+                    dos_attributes: attributes.dos.unwrap_or(0),
                 },
             );
         }
