@@ -542,6 +542,9 @@ fn killed_conversion_child() {
         Ok("ntfs-source-mid-merge") => {
             partition_conversion::ntfs_to_ext4(&partition, true).unwrap()
         }
+        Ok("ntfs-btrfs-mid-merge") => {
+            partition_conversion::ntfs_to_btrfs(&partition, true).unwrap()
+        }
         _ => partition_conversion::ext4_to_btrfs(&partition).unwrap(),
     }
 }
@@ -555,6 +558,7 @@ fn killed_conversion_recovers_after_kernel_claims_are_released() {
     check_process_interruption("ext4-mid-merge");
     check_process_interruption("ntfs-trailer");
     check_process_interruption("ntfs-source-mid-merge");
+    check_process_interruption("ntfs-btrfs-mid-merge");
 }
 
 fn check_process_interruption(phase: &str) {
@@ -583,7 +587,7 @@ fn check_process_interruption(phase: &str) {
                 .arg(tree)
                 .arg(&partition),
         );
-    } else if phase == "ntfs-source-mid-merge" {
+    } else if matches!(phase, "ntfs-source-mid-merge" | "ntfs-btrfs-mid-merge") {
         populate_ntfs_partition(fixture.path(), &partition, payload);
     } else {
         checked(
@@ -847,6 +851,43 @@ fn ntfs_to_ext4_checks_consent_and_boot_records_before_merging() {
         ),
         payload
     );
+    let mut trailer = [0xff; 512];
+    open(&partition)
+        .read_exact_at(&mut trailer, 256 * MIB - 512)
+        .unwrap();
+    assert_eq!(trailer, [0; 512]);
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper, ntfs-3g and btrfs-progs"]
+fn ntfs_to_btrfs_partition_preserves_data_and_boundaries() {
+    use ext4_to_ntfs::image::partition_conversion;
+
+    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let payload = vec![0x5a; 4 * MIB as usize];
+    populate_ntfs_partition(fixture.path(), &partition, &payload);
+    let err = partition_conversion::ntfs_to_btrfs(&partition, false).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(status(&partition).contains("No conversion journal"));
+
+    partition_conversion::ntfs_to_btrfs(&partition, true).unwrap();
+    assert!(status(&partition).contains("Recorded conversion from ntfs to btrfs is complete"));
+    assert_eq!(Filesystem::detect(&partition).unwrap(), Filesystem::Btrfs);
+    Filesystem::Btrfs.check(&partition).unwrap();
+    let restore = fixture.path().join("restore");
+    std::fs::create_dir(&restore).unwrap();
+    checked(
+        Command::new("btrfs")
+            .arg("restore")
+            .arg(&partition)
+            .arg(&restore),
+    );
+    assert_eq!(std::fs::read(restore.join("payload")).unwrap(), payload);
     let mut trailer = [0xff; 512];
     open(&partition)
         .read_exact_at(&mut trailer, 256 * MIB - 512)

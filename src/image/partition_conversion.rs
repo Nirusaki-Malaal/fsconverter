@@ -44,6 +44,17 @@ pub fn ntfs_to_ext4(path: &Path, allow_windows_metadata_loss: bool) -> io::Resul
     convert_partition(path, Filesystem::Ntfs, Filesystem::Ext4)
 }
 
+/// Import with default Linux ownership and modes, and new creation and inode change times.
+pub fn ntfs_to_btrfs(path: &Path, allow_metadata_loss: bool) -> io::Result<()> {
+    if !allow_metadata_loss {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "NTFS to Btrfs requires consent to replace Windows ownership, ACLs, creation and inode change times",
+        ));
+    }
+    convert_partition(path, Filesystem::Ntfs, Filesystem::Btrfs)
+}
+
 fn convert_partition(path: &Path, source: Filesystem, destination: Filesystem) -> io::Result<()> {
     let partition = Partition::open(path)?;
     let inspect = |partition: &Partition| match source {
@@ -78,6 +89,7 @@ fn convert_partition(path: &Path, source: Filesystem, destination: Filesystem) -
             }
             (Filesystem::Btrfs, Filesystem::Ext4) => btrfs::stage_btrfs_to_ext4(view, snapshot),
             (Filesystem::Ntfs, Filesystem::Ext4) => ext4_engine::stage_partition(view, snapshot),
+            (Filesystem::Ntfs, Filesystem::Btrfs) => btrfs::stage_ntfs_to_btrfs(view, snapshot),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "unsupported partition route",
@@ -113,7 +125,8 @@ pub fn recover(path: &Path) -> io::Result<RecoveryOutcome> {
     if !matches!(
         (tx.source, tx.destination),
         (Filesystem::Ext4, Filesystem::Btrfs | Filesystem::Ntfs)
-            | (Filesystem::Btrfs | Filesystem::Ntfs, Filesystem::Ext4)
+            | (Filesystem::Btrfs, Filesystem::Ext4)
+            | (Filesystem::Ntfs, Filesystem::Ext4 | Filesystem::Btrfs)
     ) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,

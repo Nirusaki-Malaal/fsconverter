@@ -1,15 +1,13 @@
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::process::Command;
 
 use rustix::fs::{fchown, Uid};
 
 use crate::adapters::{ext4, ntfs, Filesystem};
 use crate::engine::progress::{report, Stage};
-use crate::image::checks::{probe_ntfs_shutdown, read_label};
-use crate::image::io::{absolute_filename, capture, LockedSource, StagedImage};
+use crate::image::checks::read_label;
+use crate::image::io::{absolute_filename, LockedSource, StagedImage};
 
 use super::{input_error, metadata, Options, MIB};
 
@@ -129,31 +127,12 @@ fn populate(
 }
 
 pub(crate) fn stage_partition(source: &Path, snapshot: &Path) -> io::Result<()> {
-    let origin = source.metadata()?;
-    let target = snapshot.metadata()?;
-    if !origin.file_type().is_block_device()
-        || !target.file_type().is_block_device()
-        || origin.rdev() == target.rdev()
-        || capture(Command::new("blockdev").arg("--getro").arg(source))?.stdout != b"1\n"
-    {
-        return Err(input_error(
-            "expected a read-only source and a separate snapshot device",
-        ));
-    }
-    let mut staged = File::options().read(true).write(true).open(snapshot)?;
-    let size = staged.seek(SeekFrom::End(0))?;
-    if size != File::open(source)?.seek(SeekFrom::End(0))? {
-        return Err(input_error("source and snapshot sizes differ"));
-    }
-    probe_ntfs_shutdown(snapshot)?;
-    let label = read_label(source)?;
-    Filesystem::Ext4.validate_label(&label)?;
-    let ntfs::Import { mut mount, entries } =
-        ntfs::open_checked_import(source, None, Filesystem::Ext4)?;
-    // Erase both NTFS boot records on the snapshot only.
-    staged.write_all_at(&[0; 512], 0)?;
-    staged.write_all_at(&[0; 512], size - 512)?;
-    staged.sync_all()?;
+    let ntfs::PartitionImport {
+        import: ntfs::Import { mut mount, entries },
+        label,
+        ..
+    } = ntfs::prepare_partition_import(source, snapshot, Filesystem::Ext4)?;
+    let staged = File::open(snapshot)?;
     populate(&mount, entries, &staged, snapshot, &label, true)?;
     mount.close()?;
     if Filesystem::detect(snapshot)? != Filesystem::Ext4 {

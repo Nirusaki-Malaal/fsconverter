@@ -10,8 +10,8 @@ use crate::image::checks as filesystem_checks;
 use crate::metadata::InodeTime;
 
 pub(crate) use export::{check_filename, ExportPlan};
-pub(crate) use import::open_checked_import;
 pub use import::{open_import, Import};
+pub(crate) use import::{prepare_partition_import, PartitionImport};
 pub use names::sanitize_dir_names;
 
 pub const DEFAULT_LABEL: &str = "NTFS";

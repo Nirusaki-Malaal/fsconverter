@@ -407,14 +407,35 @@ fn ntfs_to_btrfs(
     staged.file().set_len(size)?;
     btrfs::format(staged.path(), size, label, None)?;
     let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
-    copy_tree(
-        original.path(),
-        converted.path(),
-        TreeAttributes::NtfsImport,
-    )?;
-    super::ntfs_import::restore_metadata(original.path(), converted.path())?;
+    copy_ntfs_tree(original.path(), converted.path())?;
     converted.close()?;
     original.close()
+}
+
+fn copy_ntfs_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    copy_tree(source, destination, TreeAttributes::NtfsImport)?;
+    super::ntfs_import::restore_metadata(source, destination)
+}
+
+pub(crate) fn stage_ntfs_to_btrfs(source: &Path, snapshot: &Path) -> io::Result<()> {
+    let ntfs::PartitionImport {
+        import,
+        size,
+        label,
+    } = ntfs::prepare_partition_import(source, snapshot, Filesystem::Btrfs)?;
+    let mut original = import.mount;
+    btrfs::format(snapshot, size, &label, None)?;
+    let mut converted = LoopMount::open_device(snapshot, Filesystem::Btrfs, true)?;
+    copy_ntfs_tree(original.path(), converted.path())?;
+    converted.close()?;
+    original.close()?;
+    if Filesystem::detect(snapshot)? != Filesystem::Btrfs {
+        return Err(invalid(
+            "snapshot does not contain an unambiguous Btrfs filesystem",
+        ));
+    }
+    Filesystem::Btrfs.check_output_label(snapshot, &label)?;
+    Filesystem::Btrfs.check(snapshot)
 }
 
 pub(crate) fn stage_btrfs_to_ext4(source: &Path, snapshot: &Path) -> io::Result<()> {

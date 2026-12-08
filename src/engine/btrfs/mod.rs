@@ -7,8 +7,8 @@ mod timestamps;
 mod tree_metadata;
 mod xattr_geometry;
 
-pub(crate) use conversion::stage_btrfs_to_ext4;
 pub use conversion::{run, stage_ext4_partition};
+pub(crate) use conversion::{stage_btrfs_to_ext4, stage_ntfs_to_btrfs};
 
 use std::io;
 use std::path::PathBuf;

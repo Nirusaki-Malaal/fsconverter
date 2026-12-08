@@ -1,12 +1,14 @@
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
+use std::process::Command;
 
 use crate::filesystems::ntfs::dos_attributes;
 use crate::filesystems::ntfs::mount::ReadOnlyMount;
-use crate::image::checks::check_ntfs_shutdown;
-use crate::image::io::LockedSource;
+use crate::image::checks::{check_ntfs_shutdown, probe_ntfs_shutdown, read_label};
+use crate::image::io::{capture, LockedSource};
 
 use super::super::{invalid, Filesystem};
 
@@ -43,7 +45,7 @@ pub fn open_import(
     open_checked_import(&source.path, user_mapping, destination)
 }
 
-pub(crate) fn open_checked_import(
+fn open_checked_import(
     source: &Path,
     user_mapping: Option<&Path>,
     destination: Filesystem,
@@ -54,6 +56,48 @@ pub(crate) fn open_checked_import(
     let mount = ReadOnlyMount::open(source, user_mapping)?;
     let entries = check_tree(mount.path(), destination)?;
     Ok(Import { mount, entries })
+}
+
+pub(crate) struct PartitionImport {
+    pub import: Import,
+    pub size: u64,
+    pub label: String,
+}
+
+/// Verify shutdown and inspect the tree before erasing boot records on the snapshot.
+pub(crate) fn prepare_partition_import(
+    source: &Path,
+    snapshot: &Path,
+    destination: Filesystem,
+) -> io::Result<PartitionImport> {
+    let origin = source.metadata()?;
+    let target = snapshot.metadata()?;
+    if !origin.file_type().is_block_device()
+        || !target.file_type().is_block_device()
+        || origin.rdev() == target.rdev()
+        || capture(Command::new("blockdev").arg("--getro").arg(source))?.stdout != b"1\n"
+    {
+        return Err(invalid(
+            "expected a read-only source and a separate snapshot device",
+        ));
+    }
+    let mut staged = File::options().read(true).write(true).open(snapshot)?;
+    let size = staged.seek(SeekFrom::End(0))?;
+    if size < 512 || size != File::open(source)?.seek(SeekFrom::End(0))? {
+        return Err(invalid("invalid source and snapshot sizes"));
+    }
+    probe_ntfs_shutdown(snapshot)?;
+    let label = read_label(source)?;
+    destination.validate_label(&label)?;
+    let import = open_checked_import(source, None, destination)?;
+    staged.write_all_at(&[0; 512], 0)?;
+    staged.write_all_at(&[0; 512], size - 512)?;
+    staged.sync_all()?;
+    Ok(PartitionImport {
+        import,
+        size,
+        label,
+    })
 }
 
 fn check_tree(root: &Path, destination: Filesystem) -> io::Result<u64> {
