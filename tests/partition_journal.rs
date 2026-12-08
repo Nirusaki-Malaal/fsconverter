@@ -92,7 +92,50 @@ fn gpt_fixture(partition_mib: u64) -> (tempfile::TempDir, PathBuf, LoopDevice, P
         assert!(Instant::now() < deadline, "loop partition was not created");
         thread::sleep(Duration::from_millis(10));
     }
+    // Let host probes finish while the fresh partition contains no filesystem.
+    if Command::new("udevadm").arg("--version").output().is_ok() {
+        checked(Command::new("udevadm").args(["settle", "--timeout=5"]));
+    }
     (fixture, disk, device, partition)
+}
+
+fn populate_ntfs_partition(fixture: &Path, partition: &Path, payload: &[u8]) {
+    use std::io::{Seek, SeekFrom};
+
+    let volume = fixture.join("volume.ntfs");
+    File::create(&volume).unwrap().set_len(128 * MIB).unwrap();
+    checked(
+        Command::new("mkntfs")
+            .args([
+                "-q",
+                "-Q",
+                "-F",
+                "-s",
+                "512",
+                "-p",
+                "2048",
+                "-L",
+                "NTFS data",
+            ])
+            .arg(&volume),
+    );
+    let input = fixture.join("input");
+    std::fs::write(&input, payload).unwrap();
+    checked(
+        Command::new("ntfscp")
+            .arg(&volume)
+            .arg(input)
+            .arg("/payload"),
+    );
+
+    let mut source = File::open(volume).unwrap();
+    let mut target = open(partition);
+    assert_eq!(io::copy(&mut source, &mut target).unwrap(), 128 * MIB);
+    let mut primary = [0; 512];
+    source.read_exact_at(&mut primary, 0).unwrap();
+    let end = target.seek(SeekFrom::End(0)).unwrap();
+    target.write_all_at(&primary, end - 512).unwrap();
+    target.sync_all().unwrap();
 }
 
 #[test]
@@ -496,6 +539,9 @@ fn killed_conversion_child() {
     match std::env::var("FSCONVERTER_CRASH_PHASE").as_deref() {
         Ok("ntfs-trailer") => partition_conversion::ext4_to_ntfs(&partition).unwrap(),
         Ok("ext4-mid-merge") => partition_conversion::btrfs_to_ext4(&partition).unwrap(),
+        Ok("ntfs-source-mid-merge") => {
+            partition_conversion::ntfs_to_ext4(&partition, true).unwrap()
+        }
         _ => partition_conversion::ext4_to_btrfs(&partition).unwrap(),
     }
 }
@@ -508,6 +554,7 @@ fn killed_conversion_recovers_after_kernel_claims_are_released() {
     check_process_interruption("mid-merge");
     check_process_interruption("ext4-mid-merge");
     check_process_interruption("ntfs-trailer");
+    check_process_interruption("ntfs-source-mid-merge");
 }
 
 fn check_process_interruption(phase: &str) {
@@ -536,6 +583,8 @@ fn check_process_interruption(phase: &str) {
                 .arg(tree)
                 .arg(&partition),
         );
+    } else if phase == "ntfs-source-mid-merge" {
+        populate_ntfs_partition(fixture.path(), &partition, payload);
     } else {
         checked(
             Command::new("mkfs.ext4")
@@ -733,7 +782,7 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
             checked(Command::new("ntfscat").arg(&partition).arg("/payload")),
             payload
         );
-    } else if phase == "ext4-mid-merge" {
+    } else if matches!(phase, "ext4-mid-merge" | "ntfs-source-mid-merge") {
         Filesystem::Ext4.check(&partition).unwrap();
         assert_eq!(
             checked(
@@ -754,6 +803,55 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
         );
         assert_eq!(std::fs::read(restore.join("payload")).unwrap(), payload);
     }
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and ntfs-3g"]
+fn ntfs_to_ext4_checks_consent_and_boot_records_before_merging() {
+    use ext4_to_ntfs::image::partition_conversion;
+
+    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let payload = vec![0x5a; 4 * MIB as usize];
+    populate_ntfs_partition(fixture.path(), &partition, &payload);
+    let err = partition_conversion::ntfs_to_ext4(&partition, false).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(status(&partition).contains("No conversion journal"));
+
+    let block = open(&partition);
+    let backup_offset = 128 * MIB - 512;
+    let mut backup = [0; 512];
+    block.read_exact_at(&mut backup, backup_offset).unwrap();
+    block.write_all_at(&[0; 512], backup_offset).unwrap();
+    block.sync_all().unwrap();
+    let err = partition_conversion::ntfs_to_ext4(&partition, true).unwrap_err();
+    assert!(err.to_string().contains("boot records"));
+    assert!(status(&partition).contains("No conversion journal"));
+    block.write_all_at(&backup, backup_offset).unwrap();
+    block.sync_all().unwrap();
+    drop(block);
+
+    partition_conversion::ntfs_to_ext4(&partition, true).unwrap();
+    assert!(status(&partition).contains("Recorded conversion from ntfs to ext4 is complete"));
+    assert_eq!(Filesystem::detect(&partition).unwrap(), Filesystem::Ext4);
+    Filesystem::Ext4.check(&partition).unwrap();
+    assert_eq!(
+        checked(
+            Command::new("debugfs")
+                .args(["-R", "cat /payload"])
+                .arg(&partition)
+        ),
+        payload
+    );
+    let mut trailer = [0xff; 512];
+    open(&partition)
+        .read_exact_at(&mut trailer, 256 * MIB - 512)
+        .unwrap();
+    assert_eq!(trailer, [0; 512]);
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table

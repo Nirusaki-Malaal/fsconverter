@@ -4,9 +4,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::filesystems::ntfs::dos_attributes;
+use crate::filesystems::ntfs::mount::ReadOnlyMount;
 use crate::image::checks::check_ntfs_shutdown;
 use crate::image::io::LockedSource;
-use crate::filesystems::ntfs::mount::ReadOnlyMount;
 
 use super::super::{invalid, Filesystem};
 
@@ -39,11 +39,19 @@ pub fn open_import(
     user_mapping: Option<&Path>,
     destination: Filesystem,
 ) -> io::Result<Import> {
+    check_ntfs_shutdown(source, probe)?;
+    open_checked_import(&source.path, user_mapping, destination)
+}
+
+pub(crate) fn open_checked_import(
+    source: &Path,
+    user_mapping: Option<&Path>,
+    destination: Filesystem,
+) -> io::Result<Import> {
     if destination == Filesystem::Ntfs {
         return Err(invalid("NTFS import requires a Linux destination"));
     }
-    check_ntfs_shutdown(source, probe)?;
-    let mount = ReadOnlyMount::open(&source.path, user_mapping)?;
+    let mount = ReadOnlyMount::open(source, user_mapping)?;
     let entries = check_tree(mount.path(), destination)?;
     Ok(Import { mount, entries })
 }

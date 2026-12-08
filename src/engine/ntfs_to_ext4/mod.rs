@@ -1,6 +1,7 @@
 mod convert;
 mod metadata;
 
+pub(crate) use convert::stage_partition;
 pub use convert::{convert, convert_as_owner, preflight};
 
 use std::io;

@@ -181,7 +181,7 @@ fn partition_geometry(sysfs: &Path) -> io::Result<u64> {
     if read_number(&disk.join("queue/logical_block_size"))? != 512 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "ext4-to-NTFS device preflight requires 512-byte logical sectors",
+            "NTFS device preflight requires 512-byte logical sectors",
         ));
     }
     if partition {

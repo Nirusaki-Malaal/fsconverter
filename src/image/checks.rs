@@ -168,9 +168,14 @@ pub fn check_ntfs_shutdown(source: &LockedSource, staged_image: &Path) -> io::Re
     copy_image(&source.path, probe.path(), false)?;
     source.verify_unchanged()?;
 
+    probe_ntfs_shutdown(probe.path())
+}
+
+/// The supplied path must be an expendable copy or writable snapshot.
+pub(crate) fn probe_ntfs_shutdown(path: &Path) -> io::Result<()> {
     let status = Command::new("ntfs-3g.probe")
         .arg("--readwrite")
-        .arg(probe.path())
+        .arg(path)
         .status()?;
     let message = match status.code() {
         Some(0) => return Ok(()),

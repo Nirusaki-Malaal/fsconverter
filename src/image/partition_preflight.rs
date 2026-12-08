@@ -1,6 +1,7 @@
 //! Read-only checks for native conversion of an ext4 partition.
 
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,6 +17,11 @@ use super::io::capture;
 use super::partition_journal::{Journal, Layout, Recovery, CHUNK, JOURNAL_BYTES};
 
 const MIN_NATIVE_SIZE: u64 = 112 * 1024 * 1024;
+pub(super) const NTFS_SECTOR: u64 = 512;
+
+pub(super) fn is_ntfs_boot_record(sector: &[u8; NTFS_SECTOR as usize]) -> bool {
+    &sector[3..11] == b"NTFS    " && sector[510..] == [0x55, 0xaa]
+}
 
 /// Resolve geometry before any writable mapping is set up. A successful check
 /// still requires staging and verification before the source can be modified.
@@ -171,6 +177,47 @@ pub(super) fn check_btrfs_partition(partition: &Partition) -> io::Result<Layout>
         ));
     }
     Layout::new(partition.bytes, bytes)
+}
+
+pub(super) fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
+    check_available(partition)?;
+    partition.ntfs_start_sector()?;
+    let mut primary = [0; NTFS_SECTOR as usize];
+    partition.file.read_exact_at(&mut primary, 0)?;
+    if !is_ntfs_boot_record(&primary)
+        || u16::from_le_bytes([primary[11], primary[12]]) != NTFS_SECTOR as u16
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "expected an NTFS partition with 512-byte sectors",
+        ));
+    }
+    let sectors = u64::from_le_bytes(primary[0x28..0x30].try_into().unwrap());
+    let bytes = sectors
+        .checked_add(1)
+        .and_then(|sectors| sectors.checked_mul(NTFS_SECTOR))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid NTFS volume size"))?;
+    let layout = Layout::new(partition.bytes, bytes)?;
+    let mut backup = [0; NTFS_SECTOR as usize];
+    partition
+        .file
+        .read_exact_at(&mut backup, bytes - NTFS_SECTOR)?;
+    if backup != primary {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTFS boot records at the start and end of the bounded volume do not match",
+        ));
+    }
+    partition
+        .file
+        .read_exact_at(&mut backup, partition.bytes - NTFS_SECTOR)?;
+    if is_ntfs_boot_record(&backup) && backup != primary {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conflicting NTFS boot record at the end of the partition",
+        ));
+    }
+    Ok(layout)
 }
 
 fn check_available(partition: &Partition) -> io::Result<()> {
