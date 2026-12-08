@@ -12,9 +12,9 @@ sudo target/release/partition-converter preflight /dev/sdX1 ext4 btrfs
 sudo target/release/partition-converter convert /dev/sdX1 ext4 btrfs --commit
 ```
 
-The partition must be offline, with enough unallocated space between the end of its filesystem and the end of the partition. The converter stores its recovery journal and snapshot data there, keeps GPT boundaries and partition type, and verifies the result before merging it. Preflight checks the layout. An undersized snapshot store stops the conversion before the merge. Converting a system or Windows boot partition is outside this tool's scope.
+The partition must be offline, with enough unallocated space between the end of its filesystem and the end of the partition. If the filesystem fills the partition, shrink the filesystem first while keeping the partition boundaries. Free space inside the filesystem counts only after a shrink. The converter stores its recovery journal and snapshot data in the reserved tail and preserves the GPT partition table. Preflight checks geometry. The amount of snapshot space needed depends on the conversion. If it runs out, the converter stops before the merge. This tool is for data partitions.
 
-NTFS imports require `--allow-lossy-metadata` for Windows ownership and ACLs. NTFS to Btrfs also assigns new creation and inode change times. The converter rejects unsupported entries such as NTFS alternate data streams and symlinks on export to NTFS.
+NTFS imports require `--allow-lossy-metadata` for Windows ownership and ACLs. NTFS to Btrfs also assigns new creation and inode change times. The converter rejects NTFS alternate data streams, and blocks exports to NTFS that would rename files or omit symlinks.
 
 After an interruption, keep the partition offline and run status and recovery from Linux.
 

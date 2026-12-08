@@ -7,7 +7,9 @@ use std::process::Command;
 
 use crate::filesystems::ntfs::dos_attributes;
 use crate::filesystems::ntfs::mount::ReadOnlyMount;
-use crate::image::checks::{check_ntfs_shutdown, probe_ntfs_shutdown, read_label};
+use crate::image::checks::{
+    check_ntfs_shutdown, ntfs_volume_bytes, probe_ntfs_shutdown, read_label, NTFS_SECTOR,
+};
 use crate::image::io::{capture, LockedSource};
 
 use super::super::{invalid, Filesystem};
@@ -83,15 +85,30 @@ pub(crate) fn prepare_partition_import(
     }
     let mut staged = File::options().read(true).write(true).open(snapshot)?;
     let size = staged.seek(SeekFrom::End(0))?;
-    if size < 512 || size != File::open(source)?.seek(SeekFrom::End(0))? {
+    if size < NTFS_SECTOR || size != File::open(source)?.seek(SeekFrom::End(0))? {
         return Err(invalid("invalid source and snapshot sizes"));
     }
+    let mut boot = [0; NTFS_SECTOR as usize];
+    staged.read_exact_at(&mut boot, 0)?;
+    let bytes = ntfs_volume_bytes(&boot)?;
+    if bytes > size {
+        return Err(invalid("NTFS volume exceeds the snapshot bounds"));
+    }
+    // Preflight validated the alternate, which can still be at the physical
+    // partition end after shrinking. ntfsfix checks the end of its device.
+    staged.write_all_at(&boot, size - NTFS_SECTOR)?;
+    staged.sync_all()?;
+    Filesystem::Ntfs.check(snapshot)?;
     probe_ntfs_shutdown(snapshot)?;
     let label = read_label(source)?;
     destination.validate_label(&label)?;
     let import = open_checked_import(source, None, destination)?;
-    staged.write_all_at(&[0; 512], 0)?;
-    staged.write_all_at(&[0; 512], size - 512)?;
+    let zero = [0; NTFS_SECTOR as usize];
+    staged.write_all_at(&zero, 0)?;
+    staged.write_all_at(&zero, size - NTFS_SECTOR)?;
+    if bytes != size {
+        staged.write_all_at(&zero, bytes - NTFS_SECTOR)?;
+    }
     staged.sync_all()?;
     Ok(PartitionImport {
         import,

@@ -93,8 +93,12 @@ fn gpt_fixture(partition_mib: u64) -> (tempfile::TempDir, PathBuf, LoopDevice, P
         thread::sleep(Duration::from_millis(10));
     }
     // Let host probes finish while the fresh partition contains no filesystem.
-    if Command::new("udevadm").arg("--version").output().is_ok() {
-        checked(Command::new("udevadm").args(["settle", "--timeout=5"]));
+    if Path::new("/run/udev/control").exists() {
+        checked(
+            Command::new("udevadm")
+                .args(["wait", "--timeout=15"])
+                .arg(&partition),
+        );
     }
     (fixture, disk, device, partition)
 }
@@ -832,11 +836,13 @@ fn ntfs_to_ext4_checks_consent_and_boot_records_before_merging() {
     let mut backup = [0; 512];
     block.read_exact_at(&mut backup, backup_offset).unwrap();
     block.write_all_at(&[0; 512], backup_offset).unwrap();
+    block.write_all_at(&[0; 512], 256 * MIB - 512).unwrap();
     block.sync_all().unwrap();
     let err = partition_conversion::ntfs_to_ext4(&partition, true).unwrap_err();
     assert!(err.to_string().contains("boot records"));
     assert!(status(&partition).contains("No conversion journal"));
     block.write_all_at(&backup, backup_offset).unwrap();
+    block.write_all_at(&backup, 256 * MIB - 512).unwrap();
     block.sync_all().unwrap();
     drop(block);
 
@@ -857,6 +863,75 @@ fn ntfs_to_ext4_checks_consent_and_boot_records_before_merging() {
         .read_exact_at(&mut trailer, 256 * MIB - 512)
         .unwrap();
     assert_eq!(trailer, [0; 512]);
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and ntfsresize"]
+fn ntfs_import_accepts_a_shrunk_volume_with_a_physical_alternate() {
+    use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+
+    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let volume = fixture.path().join("before-shrink.ntfs");
+    File::create(&volume).unwrap().set_len(256 * MIB).unwrap();
+    checked(
+        Command::new("mkntfs")
+            .args(["-q", "-FQ", "-p", "2048"])
+            .arg(&volume),
+    );
+    let input = fixture.path().join("payload");
+    let payload = b"file on pre-shrunk volume";
+    std::fs::write(&input, payload).unwrap();
+    checked(
+        Command::new("ntfscp")
+            .arg(&volume)
+            .arg(input)
+            .arg("/payload"),
+    );
+    checked(
+        Command::new("ntfsresize")
+            .args(["--force", "--size", "134217728"])
+            .arg(&volume),
+    );
+    // Reset scheduling on this synthetic fixture and synchronize its physical
+    // alternate, as a clean shutdown after filesystem checks would do.
+    checked(Command::new("ntfsfix").arg("-d").arg(&volume));
+    let mut source = File::open(&volume).unwrap();
+    let mut primary = [0; 512];
+    source.read_exact_at(&mut primary, 0).unwrap();
+    let reported = u64::from_le_bytes(primary[0x28..0x30].try_into().unwrap()) * 512;
+    let mut alternate = [0; 512];
+    source.read_exact_at(&mut alternate, reported).unwrap();
+    assert_ne!(alternate, primary);
+    source
+        .read_exact_at(&mut alternate, 256 * MIB - 512)
+        .unwrap();
+    assert_eq!(alternate, primary);
+    let mut target = open(&partition);
+    assert_eq!(io::copy(&mut source, &mut target).unwrap(), 256 * MIB);
+    target.sync_all().unwrap();
+    drop(target);
+
+    let layout =
+        partition_preflight::inspect(&partition, Filesystem::Ntfs, Filesystem::Ext4, None).unwrap();
+    assert_eq!(
+        layout.snapshot_range().start,
+        (reported + 512).next_multiple_of(4096)
+    );
+    partition_conversion::ntfs_to_ext4(&partition, true).unwrap();
+    Filesystem::Ext4.check(&partition).unwrap();
+    assert_eq!(
+        checked(
+            Command::new("debugfs")
+                .args(["-R", "cat /payload"])
+                .arg(&partition)
+        ),
+        payload
+    );
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table
@@ -966,6 +1041,121 @@ fn btrfs_to_ntfs_partition_preserves_data_and_link_identity() {
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and NTFS tools"]
+fn simultaneous_converters_on_partition_aliases_allow_one_writer() {
+    use std::os::unix::fs::symlink;
+    use std::sync::{Arc, Barrier};
+
+    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    checked(
+        Command::new("mkfs.ext4")
+            .args(["-q", "-b", "4096"])
+            .arg(&partition)
+            .arg("32768"),
+    );
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let alias = fixture.path().join("partition-alias");
+    symlink(&partition, &alias).unwrap();
+    let contenders = 12;
+    let start = Arc::new(Barrier::new(contenders));
+    let jobs: Vec<_> = (0..contenders)
+        .map(|index| {
+            let start = start.clone();
+            let device = if index % 2 == 0 {
+                partition.clone()
+            } else {
+                alias.clone()
+            };
+            thread::spawn(move || {
+                start.wait();
+                Command::new(env!("CARGO_BIN_EXE_partition-converter"))
+                    .arg("convert")
+                    .arg(device)
+                    .args(["ext4", "ntfs", "--commit"])
+                    .output()
+                    .unwrap()
+            })
+        })
+        .collect();
+    let mut succeeded = 0;
+    for job in jobs {
+        let result = job.join().unwrap();
+        if result.status.success() {
+            succeeded += 1;
+        } else {
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                error.contains("block device is in use")
+                    || error.contains("Resource temporarily unavailable")
+                    || error.contains("Device or resource busy")
+                    || error.contains("interrupted conversion")
+                    || error.contains("source differs from the last completed"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(succeeded, 1, "exactly one conversion must commit");
+    assert!(status(&partition).contains("Recorded conversion from ext4 to ntfs is complete"));
+    Filesystem::Ntfs.check(&partition).unwrap();
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and NTFS tools"]
+fn direct_ntfs_export_refuses_filename_changes() {
+    use ext4_to_ntfs::image::partition_conversion;
+    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+
+    let (fixture, _disk, _device, partition) = gpt_fixture(256);
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("Case"), b"first").unwrap();
+    std::fs::write(tree.join("case"), b"second").unwrap();
+    std::fs::write(tree.join("name:with-colon"), b"third").unwrap();
+    checked(
+        Command::new("mkfs.ext4")
+            .args(["-q", "-b", "4096", "-d"])
+            .arg(tree)
+            .arg(&partition)
+            .arg("32768"),
+    );
+    let err = partition_conversion::ext4_to_ntfs(&partition).unwrap_err();
+    assert!(err.to_string().contains("would rename"), "{err}");
+    assert_eq!(
+        partition_conversion::recover(&partition).unwrap(),
+        RecoveryOutcome::StagingDiscarded
+    );
+    Filesystem::Ext4.check(&partition).unwrap();
+    assert_eq!(
+        checked(
+            Command::new("debugfs")
+                .args(["-R", "cat /Case"])
+                .arg(&partition)
+        ),
+        b"first"
+    );
+    assert_eq!(
+        checked(
+            Command::new("debugfs")
+                .args(["-R", "cat /case"])
+                .arg(&partition)
+        ),
+        b"second"
+    );
+    assert_eq!(
+        checked(
+            Command::new("debugfs")
+                .args(["-R", "cat /name:with-colon"])
+                .arg(&partition)
+        ),
+        b"third"
     );
 }
 

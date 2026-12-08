@@ -12,16 +12,13 @@ use crate::filesystems::ext4::{
 };
 
 use super::block::{require_snapshot_alignment, Partition};
-use super::checks::{ext4_quota_features, read_ext4_layout};
+use super::checks::{
+    ext4_quota_features, is_ntfs_boot_record, ntfs_volume_bytes, read_ext4_layout, NTFS_SECTOR,
+};
 use super::io::capture;
 use super::partition_journal::{Journal, Layout, Recovery, CHUNK, JOURNAL_BYTES};
 
 const MIN_NATIVE_SIZE: u64 = 112 * 1024 * 1024;
-pub(super) const NTFS_SECTOR: u64 = 512;
-
-pub(super) fn is_ntfs_boot_record(sector: &[u8; NTFS_SECTOR as usize]) -> bool {
-    &sector[3..11] == b"NTFS    " && sector[510..] == [0x55, 0xaa]
-}
 
 /// Resolve geometry before any writable mapping is set up. A successful check
 /// still requires staging and verification before the source can be modified.
@@ -210,30 +207,25 @@ fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
     partition.ntfs_start_sector()?;
     let mut primary = [0; NTFS_SECTOR as usize];
     partition.file.read_exact_at(&mut primary, 0)?;
-    if !is_ntfs_boot_record(&primary)
-        || u16::from_le_bytes([primary[11], primary[12]]) != NTFS_SECTOR as u16
-    {
+    let bytes = ntfs_volume_bytes(&primary)?;
+    let bounded = bytes.checked_next_multiple_of(CHUNK).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid aligned NTFS volume size",
+        )
+    })?;
+    if partition.bytes.saturating_sub(bounded) < JOURNAL_BYTES + 3 * CHUNK {
         return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "expected an NTFS partition with 512-byte sectors",
+            io::ErrorKind::StorageFull,
+            "NTFS leaves no usable snapshot and journal space in the partition tail",
         ));
     }
-    let sectors = u64::from_le_bytes(primary[0x28..0x30].try_into().unwrap());
-    let bytes = sectors
-        .checked_add(1)
-        .and_then(|sectors| sectors.checked_mul(NTFS_SECTOR))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid NTFS volume size"))?;
-    let layout = Layout::new(partition.bytes, bytes)?;
+    let layout = Layout::new(partition.bytes, bounded)?;
     let mut backup = [0; NTFS_SECTOR as usize];
     partition
         .file
         .read_exact_at(&mut backup, bytes - NTFS_SECTOR)?;
-    if backup != primary {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "NTFS boot records at the start and end of the bounded volume do not match",
-        ));
-    }
+    let valid_inner = backup == primary;
     partition
         .file
         .read_exact_at(&mut backup, partition.bytes - NTFS_SECTOR)?;
@@ -241,6 +233,12 @@ fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "conflicting NTFS boot record at the end of the partition",
+        ));
+    }
+    if !valid_inner && backup != primary {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTFS boot records do not have a matching alternate copy",
         ));
     }
     Ok(layout)

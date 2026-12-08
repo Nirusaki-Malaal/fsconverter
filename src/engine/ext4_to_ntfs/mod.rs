@@ -114,7 +114,7 @@ fn convert_partition_snapshot(
     label: &str,
     timestamps: Option<&TimestampManifest>,
 ) -> io::Result<ConversionReport> {
-    convert_image(
+    let result = convert_image(
         staged,
         size,
         start_sector,
@@ -127,7 +127,23 @@ fn convert_partition_snapshot(
             verify_data: true,
         },
         timestamps,
-    )
+    )?;
+    if result.rename_count != 0 {
+        let example = result
+            .renames
+            .first()
+            .map_or_else(String::new, |(old, new)| {
+                format!(" including {old:?} to {new:?}")
+            });
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "direct NTFS conversion would rename {} entries{example}. Rename them in the source first",
+                result.rename_count
+            ),
+        ));
+    }
+    Ok(result)
 }
 
 /// Convert the intermediate ext4 tree that was built inside the snapshot.

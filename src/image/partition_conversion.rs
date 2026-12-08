@@ -11,8 +11,9 @@ use crate::engine::progress::{report, Stage};
 use crate::engine::{btrfs, ext4_to_ntfs as ntfs_engine, ntfs_to_ext4 as ext4_engine};
 
 use super::block::Partition;
+use super::checks::{is_ntfs_boot_record, NTFS_SECTOR};
 use super::partition_journal::{Journal, Recovery, Transaction};
-use super::partition_preflight::{check_partition, is_ntfs_boot_record, NTFS_SECTOR};
+use super::partition_preflight::check_partition;
 use super::partition_snapshot::DeviceSnapshot;
 use super::partition_transaction::{self, RecoveryOutcome};
 
@@ -110,7 +111,7 @@ pub fn convert(
             "source filesystem size changed after preflight",
         ));
     }
-    if source != Filesystem::Ext4 {
+    if source == Filesystem::Btrfs {
         backend.check_origin()?;
     }
     let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;

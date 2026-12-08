@@ -7,6 +7,28 @@ use std::process::Command;
 use crate::filesystems::ext4::EXT4_FEATURE_INCOMPAT_64BIT;
 use crate::image::io::{copy_image, run_tool, LockedSource};
 
+pub(crate) const NTFS_SECTOR: u64 = 512;
+
+pub(crate) fn is_ntfs_boot_record(sector: &[u8; NTFS_SECTOR as usize]) -> bool {
+    &sector[3..11] == b"NTFS    " && sector[510..] == [0x55, 0xaa]
+}
+
+pub(crate) fn ntfs_volume_bytes(boot: &[u8; NTFS_SECTOR as usize]) -> io::Result<u64> {
+    if !is_ntfs_boot_record(boot) || u16::from_le_bytes([boot[11], boot[12]]) != NTFS_SECTOR as u16
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "expected an NTFS partition with 512-byte sectors",
+        ));
+    }
+    // NTFS excludes the backup sector from the count in the boot record.
+    let sectors = u64::from_le_bytes(boot[0x28..0x30].try_into().unwrap());
+    sectors
+        .checked_add(1)
+        .and_then(|sectors| sectors.checked_mul(NTFS_SECTOR))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid NTFS volume size"))
+}
+
 // ext4's read-only compatibility bits for persistent quota metadata.
 pub const EXT4_RO_COMPAT_QUOTA: u32 = 0x0100;
 pub const EXT4_RO_COMPAT_PROJECT: u32 = 0x2000;
