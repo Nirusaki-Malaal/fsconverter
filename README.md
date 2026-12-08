@@ -25,6 +25,8 @@ sudo target/release/partition-converter status /dev/sdX1
 sudo target/release/partition-converter recover /dev/sdX1
 ```
 
+If an abruptly stopped converter still holds the device, reboot into Linux with the partition offline and run recovery there.
+
 ## Images
 
 ```sh

@@ -34,6 +34,8 @@ def exercise(binary, root):
         run("mount", "-t", "ext4", "-o", "ro,noload,nodev,nosuid,noexec", device, mounted)
         try:
             expect_error(*command, alias, message=b"block device is in use")
+            expect_error(binary, "convert", alias, "ext4", "btrfs", "--commit",
+                         message=b"block device is in use")
         finally:
             run("umount", mounted)
         assert checksum(image) == before

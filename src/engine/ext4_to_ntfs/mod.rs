@@ -205,7 +205,7 @@ fn convert_image(
         if dry_run {
             "DRY-RUN (read-only simulation; pass --commit to write)"
         } else {
-            "COMMIT (staged image replacement)"
+            "COMMIT (staged conversion)"
         }
     );
     println!(
