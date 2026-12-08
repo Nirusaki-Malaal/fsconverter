@@ -16,6 +16,8 @@ The partition must be offline, with enough unallocated space between the end of 
 
 NTFS imports require `--allow-lossy-metadata` for Windows ownership and ACLs. NTFS to Btrfs also assigns new creation and inode change times. The converter rejects NTFS alternate data streams, and blocks exports to NTFS that would rename files or omit symlinks.
 
+The GPT type stays as configured. Windows automatic drive-letter assignment may require a Microsoft Basic Data partition type.
+
 After an interruption, keep the partition offline and run status and recovery from Linux.
 
 ```sh
