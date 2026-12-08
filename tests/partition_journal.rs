@@ -497,9 +497,10 @@ fn killed_conversion_child() {
 
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
-fn killed_before_merge_recovers_after_kernel_claims_are_released() {
+fn killed_conversion_recovers_after_kernel_claims_are_released() {
     check_process_interruption("staging");
     check_process_interruption("merge");
+    check_process_interruption("mid-merge");
 }
 
 fn check_process_interruption(phase: &str) {
@@ -533,6 +534,46 @@ case "$FSCONVERTER_CRASH_PHASE:$1:$*" in
         kill -KILL "$PPID"
         exit 97
         ;;
+    "mid-merge:remove:"*"-snapshot")
+        for name; do :; done
+        "$FSCONVERTER_REAL_DMSETUP" status "$name" |
+            awk '$3 == "snapshot" {split($4, usage, "/"); print usage[1] - $5}' > "$FSCONVERTER_CRASH_PENDING"
+        ;;
+    "mid-merge:create:"*" snapshot-merge "*)
+        set -efu
+        dm=$FSCONVERTER_REAL_DMSETUP
+        name=
+        while [ "$1" != "--table" ]; do
+            name=$1
+            shift
+        done
+        # The generated table contains numeric device IDs and geometry only.
+        set -- $2
+        sectors=$2
+        origin=$4
+        store=$5
+        chunk=$7
+        delay="${name%-snapshot}-test-delay"
+        "$dm" create --noudevrules "$delay" --table "0 $sectors delay $origin 0 0 $origin 0 150"
+        delayed=$("$dm" info -c --noheadings --separator : -o major,minor "$delay" | tr -d '[:space:]')
+        "$dm" create --noudevrules "$name" --table "0 $sectors snapshot-merge $delayed $store P $chunk"
+        original=$(cat "$FSCONVERTER_CRASH_PENDING")
+        test "$original" -gt 0
+        for tick in $(seq 1 100); do
+            left=$("$dm" status "$name" | awk '$3 == "snapshot-merge" {split($4, usage, "/"); print usage[1] - $5}')
+            if [ "$left" -gt 0 ] && [ "$left" -lt "$original" ]; then
+                "$dm" suspend --noflush "$name"
+                left=$("$dm" status "$name" | awk '$3 == "snapshot-merge" {split($4, usage, "/"); print usage[1] - $5}')
+                test "$left" -gt 0
+                printf '%s %s
+' "$left" "$original" > "$FSCONVERTER_CRASH_PENDING"
+                kill -KILL "$PPID"
+                exit 97
+            fi
+            sleep .02
+        done
+        exit 98
+        ;;
 esac
 exec "$FSCONVERTER_REAL_DMSETUP" "$@"
 "#,
@@ -545,6 +586,7 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
         std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
+    let pending_file = fixture.path().join("pending-sectors");
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--ignored",
@@ -555,6 +597,7 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
         .env("PATH", path)
         .env("FSCONVERTER_REAL_DMSETUP", dmsetup.trim())
         .env("FSCONVERTER_CRASH_PHASE", phase)
+        .env("FSCONVERTER_CRASH_PENDING", &pending_file)
         .env("FSCONVERTER_CRASH_FIXTURE", &partition)
         .env("FSCONVERTER_CRASH_DISK", &disk)
         .output()
@@ -572,7 +615,7 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let prefix = format!("fsconverter-{operation}-");
-        for suffix in ["snapshot", "source-view", "store", "origin"] {
+        for suffix in ["snapshot", "test-delay", "source-view", "store", "origin"] {
             let name = format!("{prefix}{suffix}");
             if Command::new("dmsetup")
                 .arg("info")
@@ -600,7 +643,16 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    Filesystem::Ext4.check(&partition).unwrap();
+    if phase == "mid-merge" {
+        let pending = std::fs::read_to_string(&pending_file).unwrap();
+        let sectors: Vec<u64> = pending
+            .split_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        assert!(matches!(sectors.as_slice(), [left, original] if *left > 0 && left < original));
+    } else {
+        Filesystem::Ext4.check(&partition).unwrap();
+    }
     if phase == "staging" {
         assert!(matches!(recovery, Recovery::Staging(_)));
         assert!(status(&partition).contains("The merge was not started"));
