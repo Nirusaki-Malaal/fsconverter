@@ -61,6 +61,15 @@ pub struct Transaction {
     pub destination: Filesystem,
 }
 
+impl Transaction {
+    fn follows(self, completed: Self) -> bool {
+        self.partition_id == completed.partition_id
+            && self.operation_id != completed.operation_id
+            && self.layout == completed.layout
+            && self.source == completed.destination
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
     Empty,
@@ -110,6 +119,24 @@ impl<'a> Journal<'a> {
             (Slot::Valid(tx), Slot::Valid(next), Slot::Valid(last)) if tx == next && tx == last => {
                 Ok(Recovery::Complete(tx))
             }
+            // Keep the last verified completion while starting a new conversion.
+            // An incomplete begin write or a discarded stage leaves the old
+            // matching completion and merge records intact.
+            (Slot::Empty | Slot::Damaged, Slot::Valid(merge), Slot::Valid(last))
+                if merge == last =>
+            {
+                Ok(Recovery::Complete(last))
+            }
+            (Slot::Valid(tx), Slot::Valid(merge), Slot::Valid(last))
+                if merge == last && tx.follows(last) =>
+            {
+                Ok(Recovery::Staging(tx))
+            }
+            (Slot::Valid(tx), Slot::Valid(merge), Slot::Valid(last))
+                if merge == tx && tx.follows(last) =>
+            {
+                Ok(Recovery::ResumeMerge(tx))
+            }
             _ => Err(invalid(
                 "partition journal is damaged or inconsistent; recovery state is uncertain",
             )),
@@ -118,8 +145,14 @@ impl<'a> Journal<'a> {
 
     /// Persists start intent before the snapshot store is initialized.
     pub fn begin(&self, transaction: Transaction) -> io::Result<()> {
-        if self.inspect()? != Recovery::Empty {
-            return Err(invalid("partition already contains a conversion journal"));
+        match self.inspect()? {
+            Recovery::Empty => {}
+            Recovery::Complete(old) if transaction.follows(old) => {}
+            _ => {
+                return Err(invalid(
+                    "partition already contains an incompatible conversion journal",
+                ))
+            }
         }
         self.write(STAGING, transaction)
     }
@@ -366,5 +399,41 @@ mod tests {
         assert_eq!(read, data);
         assert!(Layout::new(16 * 4096, 16 * 4096 - JOURNAL_BYTES).is_err());
         assert_eq!(checksum(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn next_conversion_preserves_previous_completion_until_the_new_merge_is_durable() {
+        let (file, prior) = fixture();
+        let journal = reopen(&file, prior);
+        journal.begin(prior).unwrap();
+        journal.record_merge(prior).unwrap();
+        journal.record_complete(prior).unwrap();
+        let next = Transaction {
+            operation_id: [3; 16],
+            source: prior.destination,
+            destination: prior.source,
+            ..prior
+        };
+        assert!(journal.begin(prior).is_err());
+        file.write_all_at(&encode(STAGING, next)[..512], journal.offset(STAGING))
+            .unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::Complete(prior));
+        journal.begin(next).unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::Staging(next));
+        journal.clear_staging(next).unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::Complete(prior));
+
+        journal.begin(next).unwrap();
+        file.write_all_at(&encode(MERGING, next)[..512], journal.offset(MERGING))
+            .unwrap();
+        assert!(journal.inspect().is_err());
+        file.write_all_at(&encode(MERGING, next), journal.offset(MERGING))
+            .unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::ResumeMerge(next));
+        file.write_all_at(&encode(COMPLETE, next)[..512], journal.offset(COMPLETE))
+            .unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::ResumeMerge(next));
+        journal.record_complete(next).unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::Complete(next));
     }
 }

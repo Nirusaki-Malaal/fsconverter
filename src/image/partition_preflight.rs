@@ -26,7 +26,7 @@ pub(super) fn is_ntfs_boot_record(sector: &[u8; NTFS_SECTOR as usize]) -> bool {
 /// Resolve geometry before any writable mapping is set up. A successful check
 /// still requires staging and verification before the source can be modified.
 pub fn ext4_to_btrfs(path: &Path) -> io::Result<Layout> {
-    check_ext4_partition(&Partition::open(path)?, Filesystem::Btrfs)
+    inspect(path, Filesystem::Ext4, Filesystem::Btrfs, None)
 }
 
 pub fn inspect(
@@ -46,24 +46,28 @@ pub(super) fn check_partition(
     source: Filesystem,
     destination: Filesystem,
 ) -> io::Result<Layout> {
+    let completed = check_available(partition, source)?;
     if destination == Filesystem::Ntfs && u32::try_from(partition.ntfs_start_sector()?).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "partition start does not fit the NTFS boot record",
         ));
     }
-    match source {
+    let layout = match source {
         Filesystem::Ext4 => check_ext4_partition(partition, destination),
         Filesystem::Btrfs => check_btrfs_partition(partition),
         Filesystem::Ntfs => check_ntfs_partition(partition),
+    }?;
+    if completed.is_some_and(|expected| expected != layout) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "filesystem bounds differ from the last completed partition conversion",
+        ));
     }
+    Ok(layout)
 }
 
-pub(super) fn check_ext4_partition(
-    partition: &Partition,
-    destination: Filesystem,
-) -> io::Result<Layout> {
-    check_available(partition)?;
+fn check_ext4_partition(partition: &Partition, destination: Filesystem) -> io::Result<Layout> {
     let source = read_ext4_layout(&partition.file)?;
     if source.filesystem_bytes > partition.bytes
         || partition.bytes - source.filesystem_bytes < JOURNAL_BYTES + 3 * CHUNK
@@ -135,13 +139,12 @@ pub(super) fn check_ext4_partition(
 
 /// Check the Btrfs geometry and reject a pending log before reserving snapshot space.
 pub fn btrfs_to_ext4(path: &Path) -> io::Result<Layout> {
-    check_btrfs_partition(&Partition::open(path)?)
+    inspect(path, Filesystem::Btrfs, Filesystem::Ext4, None)
 }
 
-pub(super) fn check_btrfs_partition(partition: &Partition) -> io::Result<Layout> {
+fn check_btrfs_partition(partition: &Partition) -> io::Result<Layout> {
     use std::os::fd::AsRawFd;
 
-    check_available(partition)?;
     let pinned = format!(
         "/proc/{}/fd/{}",
         std::process::id(),
@@ -203,8 +206,7 @@ pub(super) fn check_btrfs_partition(partition: &Partition) -> io::Result<Layout>
     Layout::new(partition.bytes, bytes)
 }
 
-pub(super) fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
-    check_available(partition)?;
+fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
     partition.ntfs_start_sector()?;
     let mut primary = [0; NTFS_SECTOR as usize];
     partition.file.read_exact_at(&mut primary, 0)?;
@@ -244,15 +246,19 @@ pub(super) fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> 
     Ok(layout)
 }
 
-fn check_available(partition: &Partition) -> io::Result<()> {
+fn check_available(partition: &Partition, source: Filesystem) -> io::Result<Option<Layout>> {
     require_snapshot_alignment(&partition.file, CHUNK)?;
     let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
-    if journal.inspect()? != Recovery::Empty {
-        return Err(io::Error::new(
+    match journal.inspect()? {
+        Recovery::Empty => Ok(None),
+        Recovery::Complete(tx) if tx.destination == source => Ok(Some(tx.layout)),
+        Recovery::Complete(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "selected source differs from the last completed partition conversion",
+        )),
+        Recovery::Staging(_) | Recovery::ResumeMerge(_) => Err(io::Error::new(
             io::ErrorKind::ResourceBusy,
-            "partition has a conversion journal; run partition-converter status first",
-        ));
+            "partition has an interrupted conversion. Run partition-converter status first",
+        )),
     }
-
-    Ok(())
 }

@@ -374,9 +374,8 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
         .output()
         .unwrap();
     assert!(!preflight.status.success());
-    assert!(
-        String::from_utf8_lossy(&preflight.stderr).contains("partition has a conversion journal")
-    );
+    assert!(String::from_utf8_lossy(&preflight.stderr)
+        .contains("partition has an interrupted conversion"));
     Filesystem::Ext4.check(&partition).unwrap();
 
     let mut backend = DeviceSnapshot::claim(&block, tx, stage, verify).unwrap();
@@ -1015,6 +1014,20 @@ fn ext4_to_ntfs_partition_preserves_geometry_and_contents() {
         .unwrap();
     assert_eq!(bpb, backup);
 
+    partition_conversion::ntfs_to_ext4(&partition, true).unwrap();
+    assert!(status(&partition).contains("Recorded conversion from ntfs to ext4 is complete"));
+    Filesystem::Ext4.check(&partition).unwrap();
+    for name in ["/payload", "/link"] {
+        assert_eq!(
+            checked(
+                Command::new("debugfs")
+                    .arg("-R")
+                    .arg(format!("cat {name}"))
+                    .arg(&partition)
+            ),
+            payload
+        );
+    }
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table
