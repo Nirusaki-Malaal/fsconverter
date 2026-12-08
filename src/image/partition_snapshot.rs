@@ -236,7 +236,7 @@ impl Mapping {
 
     fn open(name: String, table: &str, readonly: bool) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
-            .prefix("fsconverter-map-")
+            .prefix(&format!("{name}-node-"))
             .tempdir_in("/dev")?;
         let mut create = Command::new("dmsetup");
         create.args(["create", "--noudevrules", "-M", "0600"]);

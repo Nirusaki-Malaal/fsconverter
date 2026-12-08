@@ -472,3 +472,174 @@ fn partition_entry_point_discards_staging_and_converts() {
         table
     );
 }
+
+#[test]
+#[ignore = "called by the interrupted partition conversion test"]
+fn killed_conversion_child() {
+    let Some(path) = std::env::var_os("FSCONVERTER_CRASH_FIXTURE") else {
+        return;
+    };
+    let partition = PathBuf::from(path);
+    let disk = PathBuf::from(std::env::var_os("FSCONVERTER_CRASH_DISK").unwrap());
+    let name = partition.file_name().unwrap().to_str().unwrap();
+    let number = name
+        .strip_prefix("loop")
+        .unwrap()
+        .strip_suffix("p1")
+        .unwrap();
+    assert!(number.parse::<u32>().is_ok());
+    let backing =
+        std::fs::read_to_string(format!("/sys/class/block/loop{number}/loop/backing_file"))
+            .unwrap();
+    assert_eq!(Path::new(backing.trim_end()), disk);
+    ext4_to_ntfs::image::partition_conversion::ext4_to_btrfs(&partition).unwrap();
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
+fn killed_before_merge_recovers_after_kernel_claims_are_released() {
+    check_process_interruption("staging");
+    check_process_interruption("merge");
+}
+
+fn check_process_interruption(phase: &str) {
+    use ext4_to_ntfs::image::partition_conversion;
+    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    let (fixture, disk, _loop, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let payload = b"durable across SIGKILL";
+    std::fs::write(tree.join("payload"), payload).unwrap();
+    checked(
+        Command::new("mkfs.ext4")
+            .args(["-q", "-b", "4096", "-d"])
+            .arg(tree)
+            .arg(&partition)
+            .arg("32768"),
+    );
+
+    let tools = fixture.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let shim = tools.join("dmsetup");
+    std::fs::write(
+        &shim,
+        r#"#!/bin/sh
+case "$FSCONVERTER_CRASH_PHASE:$1:$*" in
+    "staging:remove:"*"-source-view"|"merge:create:"*" snapshot-merge "*)
+        kill -KILL "$PPID"
+        exit 97
+        ;;
+esac
+exec "$FSCONVERTER_REAL_DMSETUP" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let dmsetup = checked(Command::new("sh").args(["-c", "command -v dmsetup"]));
+    let dmsetup = String::from_utf8(dmsetup).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "killed_conversion_child",
+            "--nocapture",
+        ])
+        .env("PATH", path)
+        .env("FSCONVERTER_REAL_DMSETUP", dmsetup.trim())
+        .env("FSCONVERTER_CRASH_PHASE", phase)
+        .env("FSCONVERTER_CRASH_FIXTURE", &partition)
+        .env("FSCONVERTER_CRASH_DISK", &disk)
+        .output()
+        .unwrap();
+
+    // Simulate the kernel releasing its mapper devices on restart. No calls
+    // to the converter's Rust cleanup code run after SIGKILL.
+    let block = open(&partition);
+    let journal = Journal::new(&block, 256 * MIB, [0x11; 16]).unwrap();
+    let recovery = journal.inspect().unwrap();
+    if let Recovery::Staging(tx) | Recovery::ResumeMerge(tx) = recovery {
+        let operation = tx
+            .operation_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let prefix = format!("fsconverter-{operation}-");
+        for suffix in ["snapshot", "source-view", "store", "origin"] {
+            let name = format!("{prefix}{suffix}");
+            if Command::new("dmsetup")
+                .arg("info")
+                .arg(&name)
+                .output()
+                .unwrap()
+                .status
+                .success()
+            {
+                checked(Command::new("dmsetup").args(["remove", "--retry", &name]));
+            }
+        }
+        for entry in std::fs::read_dir("/dev").unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir()
+                && entry.file_name().to_string_lossy().starts_with(&prefix)
+            {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            }
+        }
+    }
+    assert_eq!(
+        output.status.signal(),
+        Some(9),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Filesystem::Ext4.check(&partition).unwrap();
+    if phase == "staging" {
+        assert!(matches!(recovery, Recovery::Staging(_)));
+        assert!(status(&partition).contains("The merge was not started"));
+        assert_eq!(
+            partition_conversion::recover(&partition).unwrap(),
+            RecoveryOutcome::StagingDiscarded
+        );
+        assert_eq!(
+            checked(
+                Command::new("debugfs")
+                    .args(["-R", "cat /payload"])
+                    .arg(&partition)
+            ),
+            payload
+        );
+        partition_conversion::ext4_to_btrfs(&partition).unwrap();
+    } else {
+        assert!(matches!(recovery, Recovery::ResumeMerge(_)));
+        assert!(status(&partition).contains("The merge must resume"));
+        assert_eq!(
+            partition_conversion::recover(&partition).unwrap(),
+            RecoveryOutcome::MergeCompleted
+        );
+    }
+    assert_eq!(
+        partition_conversion::recover(&partition).unwrap(),
+        RecoveryOutcome::NothingPending
+    );
+    let restore = fixture.path().join("restore");
+    std::fs::create_dir(&restore).unwrap();
+    checked(
+        Command::new("btrfs")
+            .arg("restore")
+            .arg(&partition)
+            .arg(&restore),
+    );
+    assert_eq!(std::fs::read(restore.join("payload")).unwrap(), payload);
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+}
