@@ -904,8 +904,6 @@ fn ntfs_to_btrfs_partition_preserves_data_and_boundaries() {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper, ntfs-3g and btrfs-progs"]
 fn btrfs_to_ntfs_partition_preserves_data_and_link_identity() {
-    use ext4_to_ntfs::image::partition_conversion;
-
     let (fixture, disk, _device, partition) = gpt_fixture(256);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
     let tree = fixture.path().join("tree");
@@ -932,7 +930,29 @@ fn btrfs_to_ntfs_partition_preserves_data_and_link_identity() {
             .arg(tree)
             .arg(&partition),
     );
-    partition_conversion::btrfs_to_ntfs(&partition).unwrap();
+    let binary = env!("CARGO_BIN_EXE_partition-converter");
+    checked(
+        Command::new(binary)
+            .arg("preflight")
+            .arg(&partition)
+            .args(["btrfs", "ntfs"]),
+    );
+    let unconfirmed = Command::new(binary)
+        .arg("convert")
+        .arg(&partition)
+        .args(["btrfs", "ntfs"])
+        .output()
+        .unwrap();
+    assert!(!unconfirmed.status.success());
+    assert!(status(&partition).contains("No conversion journal"));
+    checked(
+        Command::new(binary)
+            .arg("convert")
+            .arg(&partition)
+            .args(["btrfs", "ntfs", "--commit"]),
+    );
+    let result = checked(Command::new(binary).arg("recover").arg(&partition));
+    assert_eq!(result, b"No interrupted conversion to recover.\n");
     assert!(status(&partition).contains("Recorded conversion from btrfs to ntfs is complete"));
     assert_eq!(Filesystem::detect(&partition).unwrap(), Filesystem::Ntfs);
     Filesystem::Ntfs.check(&partition).unwrap();

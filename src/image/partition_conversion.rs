@@ -6,66 +6,70 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use crate::adapters::Filesystem;
+use crate::adapters::{Filesystem, Route};
+use crate::engine::progress::{report, Stage};
 use crate::engine::{btrfs, ext4_to_ntfs as ntfs_engine, ntfs_to_ext4 as ext4_engine};
 
 use super::block::Partition;
 use super::partition_journal::{Journal, Recovery, Transaction};
-use super::partition_preflight::{
-    check_btrfs_partition, check_ext4_partition, check_ntfs_partition, is_ntfs_boot_record,
-    NTFS_SECTOR,
-};
+use super::partition_preflight::{check_partition, is_ntfs_boot_record, NTFS_SECTOR};
 use super::partition_snapshot::DeviceSnapshot;
 use super::partition_transaction::{self, RecoveryOutcome};
 
 /// Stage and verify a conversion before merging it into the selected partition.
 /// This route is currently exercised by the loop-device integration suite.
 pub fn ext4_to_btrfs(path: &Path) -> io::Result<()> {
-    convert_partition(path, Filesystem::Ext4, Filesystem::Btrfs)
+    convert(path, Filesystem::Ext4, Filesystem::Btrfs, false, None)
 }
 
 /// Stage and verify an ext4-to-NTFS conversion on a bounded partition snapshot.
 pub fn ext4_to_ntfs(path: &Path) -> io::Result<()> {
-    convert_partition(path, Filesystem::Ext4, Filesystem::Ntfs)
+    convert(path, Filesystem::Ext4, Filesystem::Ntfs, false, None)
 }
 
 pub fn btrfs_to_ext4(path: &Path) -> io::Result<()> {
-    convert_partition(path, Filesystem::Btrfs, Filesystem::Ext4)
+    convert(path, Filesystem::Btrfs, Filesystem::Ext4, false, None)
 }
 
 pub fn btrfs_to_ntfs(path: &Path) -> io::Result<()> {
-    convert_partition(path, Filesystem::Btrfs, Filesystem::Ntfs)
+    convert(path, Filesystem::Btrfs, Filesystem::Ntfs, false, None)
 }
 
 /// Import files and supported metadata with default Linux ownership and modes.
 pub fn ntfs_to_ext4(path: &Path, allow_windows_metadata_loss: bool) -> io::Result<()> {
-    if !allow_windows_metadata_loss {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NTFS import requires consent to discard native Windows ownership and ACLs",
-        ));
-    }
-    convert_partition(path, Filesystem::Ntfs, Filesystem::Ext4)
+    convert(
+        path,
+        Filesystem::Ntfs,
+        Filesystem::Ext4,
+        allow_windows_metadata_loss,
+        None,
+    )
 }
 
 /// Import with default Linux ownership and modes, and new creation and inode change times.
 pub fn ntfs_to_btrfs(path: &Path, allow_metadata_loss: bool) -> io::Result<()> {
-    if !allow_metadata_loss {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "NTFS to Btrfs requires consent to replace Windows ownership, ACLs, creation and inode change times",
-        ));
-    }
-    convert_partition(path, Filesystem::Ntfs, Filesystem::Btrfs)
+    convert(
+        path,
+        Filesystem::Ntfs,
+        Filesystem::Btrfs,
+        allow_metadata_loss,
+        None,
+    )
 }
 
-fn convert_partition(path: &Path, source: Filesystem, destination: Filesystem) -> io::Result<()> {
+pub fn convert(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    allow_metadata_loss: bool,
+    expected_uuid: Option<&str>,
+) -> io::Result<()> {
+    let route = Route::between(source, destination)?;
+    validate_consent(route, allow_metadata_loss)?;
+    report(Stage::Check);
     let partition = Partition::open(path)?;
-    let inspect = |partition: &Partition| match source {
-        Filesystem::Ext4 => check_ext4_partition(partition, destination),
-        Filesystem::Btrfs => check_btrfs_partition(partition),
-        Filesystem::Ntfs => check_ntfs_partition(partition),
-    };
+    partition.verify_uuid(expected_uuid)?;
+    let inspect = |partition: &Partition| check_partition(partition, source, destination);
     let layout = inspect(&partition)?;
     let start_sector = if destination == Filesystem::Ntfs {
         partition.ntfs_start_sector()?
@@ -82,25 +86,18 @@ fn convert_partition(path: &Path, source: Filesystem, destination: Filesystem) -
         destination,
     };
 
+    report(Stage::Prepare);
     let partition = partition.into_writable()?;
     let mut backend = DeviceSnapshot::claim(
         &partition.file,
         tx,
-        |view: &Path, snapshot: &Path| match (source, destination) {
-            (Filesystem::Ext4, Filesystem::Btrfs) => btrfs::stage_ext4_partition(view, snapshot),
-            (Filesystem::Ext4, Filesystem::Ntfs) => {
-                ntfs_engine::stage_partition(view, snapshot, start_sector)
-            }
-            (Filesystem::Btrfs, Filesystem::Ext4) => btrfs::stage_btrfs_to_ext4(view, snapshot),
-            (Filesystem::Btrfs, Filesystem::Ntfs) => {
-                btrfs::stage_btrfs_to_ntfs(view, snapshot, start_sector)
-            }
-            (Filesystem::Ntfs, Filesystem::Ext4) => ext4_engine::stage_partition(view, snapshot),
-            (Filesystem::Ntfs, Filesystem::Btrfs) => btrfs::stage_ntfs_to_btrfs(view, snapshot),
-            _ => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unsupported partition route",
-            )),
+        |view: &Path, snapshot: &Path| match route {
+            Route::Ext4ToBtrfs => btrfs::stage_ext4_partition(view, snapshot),
+            Route::Ext4ToNtfs => ntfs_engine::stage_partition(view, snapshot, start_sector),
+            Route::BtrfsToExt4 => btrfs::stage_btrfs_to_ext4(view, snapshot),
+            Route::BtrfsToNtfs => btrfs::stage_btrfs_to_ntfs(view, snapshot, start_sector),
+            Route::NtfsToExt4 => ext4_engine::stage_partition(view, snapshot),
+            Route::NtfsToBtrfs => btrfs::stage_ntfs_to_btrfs(view, snapshot),
         },
         |path: &Path| verify_destination(&partition, tx, path),
     )?;
@@ -121,25 +118,37 @@ fn convert_partition(path: &Path, source: Filesystem, destination: Filesystem) -
     backend.close()
 }
 
+pub fn validate_consent(route: Route, allow_metadata_loss: bool) -> io::Result<()> {
+    let message = match route {
+        Route::NtfsToExt4 => "NTFS to ext4 replaces native Windows ownership and ACLs",
+        Route::NtfsToBtrfs => {
+            "NTFS to Btrfs replaces native Windows ownership, ACLs, creation and inode change times"
+        }
+        _ => return Ok(()),
+    };
+    if allow_metadata_loss {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("{message}. Pass --allow-lossy-metadata to proceed"),
+    ))
+}
+
 /// Recover an interrupted conversion when its mapper devices have been released.
 pub fn recover(path: &Path) -> io::Result<RecoveryOutcome> {
+    recover_identified(path, None)
+}
+
+pub fn recover_identified(path: &Path, expected_uuid: Option<&str>) -> io::Result<RecoveryOutcome> {
     let partition = Partition::open(path)?;
+    partition.verify_uuid(expected_uuid)?;
     let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
     let tx = match journal.inspect()? {
         Recovery::Staging(tx) | Recovery::ResumeMerge(tx) => tx,
         Recovery::Empty | Recovery::Complete(_) => return Ok(RecoveryOutcome::NothingPending),
     };
-    if !matches!(
-        (tx.source, tx.destination),
-        (Filesystem::Ext4, Filesystem::Btrfs | Filesystem::Ntfs)
-            | (Filesystem::Btrfs, Filesystem::Ext4 | Filesystem::Ntfs)
-            | (Filesystem::Ntfs, Filesystem::Ext4 | Filesystem::Btrfs)
-    ) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unsupported partition recovery route",
-        ));
-    }
+    Route::between(tx.source, tx.destination)?;
 
     let partition = partition.into_writable()?;
     let mut backend = DeviceSnapshot::claim(

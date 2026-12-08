@@ -2,6 +2,8 @@
 
 use std::io;
 
+use crate::engine::progress::{report, Stage};
+
 use super::partition_journal::{Journal, Recovery, Transaction};
 
 /// The caller retains exclusive control of the target throughout each operation.
@@ -29,6 +31,7 @@ pub fn convert(
     transaction: Transaction,
 ) -> io::Result<()> {
     journal.begin(transaction)?;
+    report(Stage::Convert);
     backend.stage_verified(transaction)?;
     journal.record_merge(transaction)?;
     finish_merge(journal, backend, transaction)
@@ -68,6 +71,7 @@ fn finish_merge(
     backend: &mut impl SnapshotBackend,
     transaction: Transaction,
 ) -> io::Result<()> {
+    report(Stage::Publish);
     backend.merge(transaction)?;
     backend.verify_destination(transaction)?;
     journal.record_complete(transaction)

@@ -5,7 +5,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::adapters::Filesystem;
+use crate::adapters::{Filesystem, Route};
 use crate::filesystems::ext4::{
     EXT4_FEATURE_INCOMPAT_EA_INODE, EXT4_FEATURE_INCOMPAT_INLINE_DATA,
     EXT4_FEATURE_RO_COMPAT_BIGALLOC,
@@ -27,6 +27,36 @@ pub(super) fn is_ntfs_boot_record(sector: &[u8; NTFS_SECTOR as usize]) -> bool {
 /// still requires staging and verification before the source can be modified.
 pub fn ext4_to_btrfs(path: &Path) -> io::Result<Layout> {
     check_ext4_partition(&Partition::open(path)?, Filesystem::Btrfs)
+}
+
+pub fn inspect(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    expected_uuid: Option<&str>,
+) -> io::Result<Layout> {
+    Route::between(source, destination)?;
+    let partition = Partition::open(path)?;
+    partition.verify_uuid(expected_uuid)?;
+    check_partition(&partition, source, destination)
+}
+
+pub(super) fn check_partition(
+    partition: &Partition,
+    source: Filesystem,
+    destination: Filesystem,
+) -> io::Result<Layout> {
+    if destination == Filesystem::Ntfs && u32::try_from(partition.ntfs_start_sector()?).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "partition start does not fit the NTFS boot record",
+        ));
+    }
+    match source {
+        Filesystem::Ext4 => check_ext4_partition(partition, destination),
+        Filesystem::Btrfs => check_btrfs_partition(partition),
+        Filesystem::Ntfs => check_ntfs_partition(partition),
+    }
 }
 
 pub(super) fn check_ext4_partition(
@@ -65,12 +95,6 @@ pub(super) fn check_ext4_partition(
             }
         }
         Filesystem::Ntfs => {
-            if u32::try_from(partition.ntfs_start_sector()?).is_err() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "partition start does not fit the NTFS boot record",
-                ));
-            }
             if source.block_size != CHUNK {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

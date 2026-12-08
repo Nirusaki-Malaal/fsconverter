@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{major, makedev, minor, mknodat, FileType, Mode, CWD};
 
+use crate::engine::progress::{report, Stage as ProgressStage};
+
 use super::block::{require_snapshot_alignment, sysfs_path};
 use super::io::capture;
 use super::partition_journal::{Transaction, CHUNK};
@@ -146,6 +148,7 @@ where
         )?;
         let mut snapshot = self.map_snapshot("snapshot")?;
         (self.stage)(view.path(), snapshot.path())?;
+        report(ProgressStage::Verify);
         File::open(snapshot.path())?.sync_all()?;
         // Query the kernel after writing and flushing. An overflowed store is invalid.
         snapshot_usage(&snapshot.status()?, "snapshot")?;

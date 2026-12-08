@@ -100,6 +100,18 @@ impl Partition {
         partition_geometry(&sysfs_path(self.file.metadata()?.rdev())?)
     }
 
+    pub fn verify_uuid(&self, expected: Option<&str>) -> io::Result<()> {
+        if let Some(uuid) = expected {
+            if parse_partition_id(uuid) != Some(self.id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "partition identity changed since selection",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // Device mapper takes the exclusive kernel claim itself. Reopen the
     // pinned device without O_EXCL so that it can take over the claim.
     pub fn into_writable(mut self) -> io::Result<Self> {
