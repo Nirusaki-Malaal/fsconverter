@@ -1815,6 +1815,7 @@ version = "0.1.0"
 dependencies = [
  "ext4-to-ntfs",
  "gpui",
+ "serde_json",
 ]
 
 [[package]]

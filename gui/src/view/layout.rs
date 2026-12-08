@@ -23,7 +23,7 @@ impl Converter {
     fn selection(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.controls_locked();
         let mut form = card()
-            .child(section_title("Source image"))
+            .child(section_title("Source"))
             .child(
                 div()
                     .flex()
@@ -43,12 +43,12 @@ impl Converter {
                                         .as_ref()
                                         .and_then(|img| img.path.file_name())
                                         .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "No image selected".into()),
+                                        .unwrap_or_else(|| "No source selected".into()),
                                 ),
                             )
                             .child(div().text_sm().text_color(rgb(MUTED)).child(
                                 self.image.as_ref().map_or(
-                                    "Browse or drop a filesystem image".into(),
+                                    "Select a partition or open an image".into(),
                                     |img| {
                                         format!(
                                             "{}  ·  {:.1} MiB",
@@ -70,12 +70,82 @@ impl Converter {
                     )
                     .child(button(
                         "browse-image",
-                        "Browse…",
+                        "Open image…",
                         false,
                         !locked,
                         cx.listener(|this, _, _, cx| this.browse_image(cx)),
+                    ))
+                    .child(button(
+                        "browse-partitions",
+                        "Partitions",
+                        self.partitions.is_some(),
+                        !locked,
+                        cx.listener(|this, _, _, cx| this.browse_partitions(cx)),
                     )),
             )
+            .children(self.partitions.as_ref().map(|devices| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(devices.is_empty(), |list| {
+                        list.child("No GPT partitions found")
+                    })
+                    .children(devices.iter().enumerate().map(|(index, device)| {
+                        let selected = device.clone();
+                        let recovery = device.clone();
+                        let detail = if device.mounted {
+                            "Mounted".into()
+                        } else {
+                            device.filesystem.map_or_else(
+                                || "Unknown filesystem".into(),
+                                |kind| kind.to_string(),
+                            )
+                        };
+                        div()
+                            .id(("partition", index))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_sm()
+                                    .child(div().truncate().child(display(&device.path)))
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                        "{detail} · {:.1} MiB",
+                                        device.bytes as f64 / 1_048_576.
+                                    ))),
+                            )
+                            .child(button(
+                                "select",
+                                "Select",
+                                false,
+                                !locked && !device.mounted && device.filesystem.is_some(),
+                                cx.listener(move |this, _, _, cx| {
+                                    match crate::job::Image::from_partition(selected.clone()) {
+                                        Ok(image) => this.select_source(image),
+                                        Err(err) => {
+                                            this.state =
+                                                State::Failed(crate::job::Failure::from_error(err))
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button(
+                                "recover",
+                                "Recover…",
+                                false,
+                                !locked && !device.mounted,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.pending_recovery = Some(recovery.clone());
+                                    cx.notify();
+                                }),
+                            ))
+                    }))
+            }))
             .child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(section_title("Target filesystem"))
             .child(
@@ -139,29 +209,42 @@ impl Converter {
                     )),
             );
         } else if self.target.is_some() {
-            form = form.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("Replaces this image after verification. Keep a backup."),
-            );
+            let detail = if self.partition_selected() {
+                "Converts this partition in place. Recovery data uses space after the existing filesystem."
+            } else {
+                "Replaces this image after verification."
+            };
+            form = form.child(div().text_sm().text_color(rgb(MUTED)).child(detail));
         }
         form.child(div().h(px(1.)).bg(rgb(BORDER)))
             .child(toggle(
                 "admin",
                 "Use administrator permissions",
                 self.admin,
-                !locked,
+                !locked && !self.partition_selected(),
                 cx.listener(|this, _, _, cx| {
                     this.admin = !this.admin;
                     this.clear_validation();
                     cx.notify();
                 }),
             ))
-            .when(self.target.is_some() && !self.new_output(), |form| {
+            .when(self.target.is_some() && if self.partition_selected() {
+                self.image.as_ref().is_some_and(|image| image.filesystem == Filesystem::Ntfs)
+            } else {
+                !self.new_output()
+            }, |form| {
+                let label = if self.partition_selected() {
+                    if self.target == Some(Filesystem::Btrfs) {
+                        "Allow replacement of Windows ownership, ACLs, creation and change times"
+                    } else {
+                        "Allow replacement of Windows ownership and ACLs"
+                    }
+                } else {
+                    "Allow metadata loss"
+                };
                 form.child(toggle(
                     "allow-loss",
-                    "Allow metadata loss",
+                    label,
                     self.allow_loss,
                     !locked,
                     cx.listener(|this, _, _, cx| {
@@ -171,7 +254,7 @@ impl Converter {
                     }),
                 ))
             })
-            .when(self.target == Some(Filesystem::Ntfs), |form| {
+            .when(self.target == Some(Filesystem::Ntfs) && !self.partition_selected(), |form| {
                 form.child(toggle(
                     "allow-skips",
                     "Allow skipping symlinks and special files",
@@ -190,18 +273,13 @@ impl Converter {
         let (title, detail, color, progress) = match &self.state {
             State::Ready => (
                 "Ready",
-                "Select an image and target to run preflight.".into(),
+                "Select a source and target to run preflight.".into(),
                 MUTED,
                 0.,
             ),
-            State::Loading => (
-                "Reading image",
-                "Detecting the source filesystem.".into(),
-                MUTED,
-                0.08,
-            ),
+            State::Loading => ("Finding filesystems", "".into(), MUTED, 0.08),
             State::Running { commit, stage } => (
-                stage.label(),
+                stage.label(self.partition_selected() || self.image.is_none()),
                 if *commit {
                     "Progress by conversion stage".into()
                 } else {
@@ -217,6 +295,7 @@ impl Converter {
                 1.,
             ),
             State::Complete(path) => ("Conversion complete", display(path), GOOD, 1.),
+            State::Recovered(path) => ("Recovery finished", display(path), GOOD, 1.),
             State::Failed(error) => (
                 "Could not continue",
                 format!("{}  ·  {}", error.code, error.message),
@@ -288,11 +367,53 @@ impl Converter {
     }
 
     fn actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(partition) = &self.pending_recovery {
+            return div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(rgb(WARN))
+                        .child(format!(
+                            "Recover {}? This may resume an interrupted merge.",
+                            partition.path.display()
+                        )),
+                )
+                .child(button(
+                    "cancel-recovery",
+                    "Back",
+                    false,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.pending_recovery = None;
+                        cx.notify();
+                    }),
+                ))
+                .child(button(
+                    "confirm-recovery",
+                    "Recover partition",
+                    true,
+                    true,
+                    cx.listener(|this, _, _, cx| {
+                        this.start_recovery(cx);
+                    }),
+                ))
+                .into_any_element();
+        }
         if self.confirm {
-            let prompt = if self.new_output() {
-                "Create the verified output image?"
+            let prompt = if self.partition_selected() {
+                format!(
+                    "Convert {} to {} in place?",
+                    self.image.as_ref().unwrap().path.display(),
+                    self.target.unwrap(),
+                )
+            } else if self.new_output() {
+                "Create the verified output image?".into()
             } else {
-                "Replace the selected image after verification?"
+                "Replace the selected image after verification?".into()
             };
             return div()
                 .flex()
@@ -335,7 +456,7 @@ impl Converter {
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Offline image files only"),
+                    .child("Offline partitions and images"),
             )
             .child(
                 div()
@@ -417,7 +538,7 @@ impl Render for Converter {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(MUTED))
-                                    .child("Filesystem image conversion"),
+                                    .child("Filesystem conversion"),
                             ),
                     ),
             )

@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 gpui = "0.2.2"
 ext4-to-ntfs = { path = ".." }
+serde_json = "1"
 
 [profile.dev]
 debug = 0

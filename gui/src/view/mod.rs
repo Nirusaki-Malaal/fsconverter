@@ -8,6 +8,7 @@ use ext4_to_ntfs::adapters::Filesystem;
 use gpui::{AppContext, Context, FocusHandle, PathPromptOptions, Window};
 
 use crate::job::{self, Event, Failure, Image, Job, Stage};
+use crate::partitions::{self, Entry};
 
 #[derive(Default)]
 enum State {
@@ -20,6 +21,7 @@ enum State {
     },
     Checked,
     Complete(PathBuf),
+    Recovered(PathBuf),
     Failed(Failure),
 }
 
@@ -36,6 +38,8 @@ pub struct Converter {
     state: State,
     confirm: bool,
     dialog_open: bool,
+    partitions: Option<Vec<Entry>>,
+    pending_recovery: Option<Entry>,
     log: VecDeque<String>,
 }
 
@@ -60,6 +64,8 @@ impl Converter {
             state,
             confirm: false,
             dialog_open: false,
+            partitions: None,
+            pending_recovery: None,
             log: VecDeque::new(),
         }
     }
@@ -73,6 +79,7 @@ impl Converter {
             || matches!(self.state, State::Loading)
             || self.dialog_open
             || self.confirm
+            || self.pending_recovery.is_some()
     }
 
     fn clear_validation(&mut self) {
@@ -89,14 +96,7 @@ impl Converter {
             let _ = this.update(cx, |this, cx| {
                 this.clear_validation();
                 match result {
-                    Ok(image) => {
-                        this.image = Some(image);
-                        this.target = None;
-                        this.output = None;
-                        this.allow_loss = false;
-                        this.allow_skipped = false;
-                        this.admin = false;
-                    }
+                    Ok(image) => this.select_source(image),
                     Err(error) => {
                         this.image = None;
                         this.target = None;
@@ -108,6 +108,56 @@ impl Converter {
             });
         })
         .detach();
+    }
+
+    fn select_source(&mut self, image: Image) {
+        self.clear_validation();
+        self.admin = image.partition;
+        self.image = Some(image);
+        self.target = None;
+        self.output = None;
+        self.allow_loss = false;
+        self.allow_skipped = false;
+        self.partitions = None;
+    }
+
+    fn browse_partitions(&mut self, cx: &mut Context<Self>) {
+        if self.controls_locked() {
+            return;
+        }
+        if self.partitions.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.state = State::Loading;
+        let task = cx.background_spawn(async { partitions::list().map_err(Failure::from_error) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(devices) => {
+                        this.partitions = Some(devices);
+                        this.state = State::Ready;
+                    }
+                    Err(err) => this.state = State::Failed(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_recovery(&mut self, cx: &mut Context<Self>) {
+        if let Some(partition) = self.pending_recovery.take() {
+            let path = partition.path;
+            let receiver = job::start_recovery(path.clone(), partition.uuid);
+            self.partitions = None;
+            self.image = None;
+            self.target = None;
+            self.output = None;
+            self.monitor(receiver, Some(State::Recovered(path)), cx);
+        }
     }
 
     fn browse_image(&mut self, cx: &mut Context<Self>) {
@@ -179,7 +229,11 @@ impl Converter {
         self.image
             .as_ref()
             .zip(self.target)
-            .is_some_and(|(img, target)| job::creates_image(img.filesystem, target))
+            .is_some_and(|(img, target)| job::creates_image(img, target))
+    }
+
+    fn partition_selected(&self) -> bool {
+        self.image.as_ref().is_some_and(|image| image.partition)
     }
 
     fn start(&mut self, commit: bool, cx: &mut Context<Self>) {
@@ -202,10 +256,19 @@ impl Converter {
             admin: self.admin,
             commit,
         });
+        self.monitor(receiver, commit.then_some(State::Complete(output)), cx);
+    }
+
+    fn monitor(
+        &mut self,
+        receiver: std::sync::mpsc::Receiver<Event>,
+        mut success: Option<State>,
+        cx: &mut Context<Self>,
+    ) {
         self.confirm = false;
         self.log.clear();
         self.state = State::Running {
-            commit,
+            commit: success.is_some(),
             stage: Stage::Check,
         };
         let timer = cx.background_executor().clone();
@@ -242,10 +305,9 @@ impl Converter {
                                     }
                                     this.log.push_back(line.chars().take(4_000).collect());
                                 }
-                                Event::Finished(Ok(())) if commit => {
-                                    this.state = State::Complete(output.clone())
+                                Event::Finished(Ok(())) => {
+                                    this.state = success.take().unwrap_or(State::Checked);
                                 }
-                                Event::Finished(Ok(())) => this.state = State::Checked,
                                 Event::Finished(Err(error)) => this.state = State::Failed(error),
                             }
                         }

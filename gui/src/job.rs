@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,6 +10,7 @@ use std::thread;
 
 use ext4_to_ntfs::adapters::{Filesystem, Route};
 use ext4_to_ntfs::engine::{btrfs, ext4_to_ntfs as forward, ntfs_to_ext4 as reverse, progress};
+use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
 use ext4_to_ntfs::image_io::{absolute_filename, LockedSource};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,14 +19,25 @@ pub struct Image {
     pub filesystem: Filesystem,
     pub bytes: u64,
     identity: String,
+    pub partition: bool,
 }
 
 impl Image {
     pub fn read(path: &Path) -> io::Result<Self> {
         let path = absolute_filename(path)?;
         let metadata = fs::symlink_metadata(&path)?;
+        if fs::metadata(&path)?.file_type().is_block_device() {
+            let path = path.canonicalize()?;
+            let device = crate::partitions::list()?
+                .into_iter()
+                .find(|device| device.path == path)
+                .ok_or_else(|| invalid("Choose a GPT partition with a supported filesystem."))?;
+            return Self::from_partition(device);
+        }
         if !metadata.is_file() {
-            return Err(invalid("Choose a regular, unmounted filesystem image. Physical disks and symlinks are unsupported."));
+            return Err(invalid(
+                "Choose a regular filesystem image or an offline GPT partition.",
+            ));
         }
         let identity = format!(
             "{}:{}:{}:{}:{}:{}:{}",
@@ -42,12 +54,31 @@ impl Image {
             path,
             bytes: metadata.len(),
             identity,
+            partition: false,
+        })
+    }
+
+    pub fn from_partition(device: crate::partitions::Entry) -> io::Result<Self> {
+        if device.mounted {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "Unmount the partition before selecting it.",
+            ));
+        }
+        Ok(Self {
+            path: device.path,
+            filesystem: device
+                .filesystem
+                .ok_or_else(|| invalid("Partition has no supported filesystem signature."))?,
+            bytes: device.bytes,
+            identity: format!("partition:{}", device.uuid),
+            partition: true,
         })
     }
 }
 
-pub fn creates_image(source: Filesystem, target: Filesystem) -> bool {
-    source == Filesystem::Ntfs && target == Filesystem::Ext4
+pub fn creates_image(source: &Image, target: Filesystem) -> bool {
+    !source.partition && source.filesystem == Filesystem::Ntfs && target == Filesystem::Ext4
 }
 
 #[derive(Clone)]
@@ -88,24 +119,72 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
     let [action, path, origin, target, identity, output, skipped, loss]: [OsString; 8] = arguments
         .try_into()
         .map_err(|_| invalid("Invalid worker arguments."))?;
+    let uuid = identity
+        .to_str()
+        .and_then(|value| value.strip_prefix("partition:"));
+    if action == "recover" {
+        let uuid = uuid.ok_or_else(|| invalid("Recovery requires a partition UUID."))?;
+        progress::enable();
+        let result = partition_conversion::recover_identified(Path::new(&path), Some(uuid))?;
+        use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+        println!(
+            "{}",
+            match result {
+                RecoveryOutcome::NothingPending => "No interrupted conversion to recover.",
+                RecoveryOutcome::StagingDiscarded =>
+                    "Staging discarded. The source filesystem is intact.",
+                RecoveryOutcome::MergeCompleted => "Conversion merge recovered and verified.",
+            }
+        );
+        return Ok(());
+    }
     let commit = match action.to_str() {
         Some("check") => false,
         Some("convert") => true,
         _ => return Err(invalid("Unknown worker action.")),
     };
+    let destination: Filesystem = target
+        .to_str()
+        .ok_or_else(|| invalid("Invalid destination."))?
+        .parse()?;
+    let allow_lossy_metadata = loss == "yes";
+    progress::enable();
+    if let Some(uuid) = uuid {
+        if !output.is_empty() || skipped != "no" {
+            return Err(invalid(
+                "Direct conversion does not accept an output path or skipped files.",
+            ));
+        }
+        let source: Filesystem = origin
+            .to_str()
+            .ok_or_else(|| invalid("Invalid source."))?
+            .parse()?;
+        let path = Path::new(&path);
+        if commit {
+            return partition_conversion::convert(
+                path,
+                source,
+                destination,
+                allow_lossy_metadata,
+                Some(uuid),
+            );
+        }
+        partition_conversion::validate_consent(
+            Route::between(source, destination)?,
+            allow_lossy_metadata,
+        )?;
+        let range =
+            partition_preflight::inspect(path, source, destination, Some(uuid))?.snapshot_range();
+        println!("Snapshot range {}..{} bytes. The conversion will stage and verify the result before merging.", range.start, range.end);
+        return Ok(());
+    }
     let image = Image::read(Path::new(&path))?;
     if identity != image.identity.as_str() || origin != image.filesystem.to_string().as_str() {
         return Err(invalid(
             "Image changed since selection. Select it again and run preflight.",
         ));
     }
-    let destination: Filesystem = target
-        .to_str()
-        .ok_or_else(|| invalid("Invalid destination."))?
-        .parse()?;
     let allow_skipped = skipped == "yes";
-    let allow_lossy_metadata = loss == "yes";
-    progress::enable();
     match Route::between(image.filesystem, destination)? {
         Route::Ext4ToNtfs => {
             if !commit {
@@ -179,13 +258,15 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Check => "Checking source",
-            Self::Prepare => "Preparing staging image",
-            Self::Convert => "Converting filesystem",
-            Self::Verify => "Verifying output",
-            Self::Publish => "Publishing image",
+    pub fn label(self, partition: bool) -> &'static str {
+        match (self, partition) {
+            (Self::Check, _) => "Checking source",
+            (Self::Prepare, true) => "Preparing partition snapshot",
+            (Self::Prepare, false) => "Preparing staging image",
+            (Self::Convert, _) => "Converting filesystem",
+            (Self::Verify, _) => "Verifying output",
+            (Self::Publish, true) => "Merging into partition",
+            (Self::Publish, false) => "Publishing image",
         }
     }
 
@@ -244,17 +325,43 @@ pub enum Event {
 }
 
 pub fn start(job: Job) -> Receiver<Event> {
+    start_worker(job.args(), job.admin)
+}
+
+pub fn start_recovery(path: PathBuf, uuid: String) -> Receiver<Event> {
+    start_worker(
+        vec![
+            "--worker".into(),
+            "recover".into(),
+            path.into_os_string(),
+            OsString::new(),
+            OsString::new(),
+            format!("partition:{uuid}").into(),
+            OsString::new(),
+            "no".into(),
+            "no".into(),
+        ],
+        true,
+    )
+}
+
+fn start_worker(args: Vec<OsString>, admin: bool) -> Receiver<Event> {
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let result = launch(&job, &sender).unwrap_or_else(|err| Err(Failure::from_error(err)));
+        let result =
+            launch(args, admin, &sender).unwrap_or_else(|err| Err(Failure::from_error(err)));
         let _ = sender.send(Event::Finished(result));
     });
     receiver
 }
 
-fn launch(job: &Job, sender: &Sender<Event>) -> io::Result<Result<(), Failure>> {
+fn launch(
+    args: Vec<OsString>,
+    admin: bool,
+    sender: &Sender<Event>,
+) -> io::Result<Result<(), Failure>> {
     let executable = std::env::current_exe()?;
-    let mut command = if job.admin {
+    let mut command = if admin {
         let mut launcher = Command::new("/usr/bin/pkexec");
         launcher.arg(executable);
         launcher
@@ -262,7 +369,7 @@ fn launch(job: &Job, sender: &Sender<Event>) -> io::Result<Result<(), Failure>> 
         Command::new(executable)
     };
     let mut child = command
-        .args(job.args())
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -283,22 +390,20 @@ fn launch(job: &Job, sender: &Sender<Event>) -> io::Result<Result<(), Failure>> 
         if let Some(error) = error {
             return Ok(Err(error));
         }
-        Ok(Err(
-            if job.admin && matches!(status.code(), Some(126 | 127)) {
-                Failure {
-                    code: "FS-AUTH".into(),
-                    message: "Administrator authorization was cancelled or unavailable.".into(),
-                }
-            } else {
-                Failure {
-                    code: status
-                        .code()
-                        .map(|code| format!("EXIT-{code}"))
-                        .unwrap_or_else(|| format!("SIGNAL-{}", status.signal().unwrap_or(0))),
-                    message: "The conversion worker stopped. Review the activity log.".into(),
-                }
-            },
-        ))
+        Ok(Err(if admin && matches!(status.code(), Some(126 | 127)) {
+            Failure {
+                code: "FS-AUTH".into(),
+                message: "Administrator authorization was cancelled or unavailable.".into(),
+            }
+        } else {
+            Failure {
+                code: status
+                    .code()
+                    .map(|code| format!("EXIT-{code}"))
+                    .unwrap_or_else(|| format!("SIGNAL-{}", status.signal().unwrap_or(0))),
+                message: "The conversion worker stopped. Review the activity log.".into(),
+            }
+        }))
     })
 }
 

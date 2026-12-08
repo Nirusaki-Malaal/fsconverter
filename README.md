@@ -1,8 +1,29 @@
 # fsconverter
 
-Convert offline filesystem images on Linux between ext4, NTFS, and Btrfs in all six directions. The converter uses in-place algorithms on staged images where supported and rebuilds the filesystem for other routes. It checks the staged result before replacing the original image. The standalone NTFS-to-ext4 command writes a separate image.
+Convert offline GPT data partitions and filesystem images on Linux between ext4, NTFS, and Btrfs in all six directions.
 
-Build with Rust and Cargo. Install e2fsprogs, ntfs-3g, btrfs-progs, rsync, and Linux mount tools for the routes you use.
+## Partitions
+
+Build with Rust and Cargo. Install e2fsprogs, ntfs-3g, btrfs-progs, rsync, device-mapper, and Linux mount tools.
+
+```sh
+cargo build --release --locked
+sudo target/release/partition-converter preflight /dev/sdX1 ext4 btrfs
+sudo target/release/partition-converter convert /dev/sdX1 ext4 btrfs --commit
+```
+
+The partition must be offline, with enough unallocated space between the end of its filesystem and the end of the partition. The converter stores its recovery journal and snapshot data there, keeps GPT boundaries and partition type, and verifies the result before merging it. Preflight checks the layout. An undersized snapshot store stops the conversion before the merge. Converting a system or Windows boot partition is outside this tool's scope.
+
+NTFS imports require `--allow-lossy-metadata` for Windows ownership and ACLs. NTFS to Btrfs also assigns new creation and inode change times. The converter rejects unsupported entries such as NTFS alternate data streams and symlinks on export to NTFS.
+
+After an interruption, keep the partition offline and run status and recovery from Linux.
+
+```sh
+sudo target/release/partition-converter status /dev/sdX1
+sudo target/release/partition-converter recover /dev/sdX1
+```
+
+## Images
 
 ```sh
 cargo build --release --locked
@@ -25,7 +46,7 @@ Use a backed-up, unmounted image with enough free space for staging. Omit `--com
 
 ## Code layout
 
-- `src/bin/` contains the three commands and their argument parsing.
+- `src/bin/` contains the commands and their argument parsing.
 - `src/adapters/` contains the compatibility rules for ext4, NTFS, and Btrfs.
 - `src/metadata.rs` defines the source facts used by compatibility rules.
 - `src/engine/` runs and verifies conversions.
@@ -41,6 +62,6 @@ Build and launch the Linux [GPUI](https://www.gpui.rs/) app with a current stabl
 cargo run --locked --manifest-path gui/Cargo.toml
 ```
 
-Browse for or drop an offline image containing a single filesystem. Choose a target, run preflight, and review the conversion before confirming. The progress bar tracks stages. The activity panel shows tool output and error codes.
+Select an offline GPT partition or open an image. Choose a target, run preflight, and review the conversion before confirming. The progress bar tracks stages. The activity panel shows tool output and error codes. Use **Recover** in the partition list to resume an interrupted merge or discard interrupted staging.
 
-The desktop app uses the same conversion engines as the command line. Five routes replace the selected image after verification. NTFS → ext4 creates a new image. Physical block devices and mounted images are unsupported. Use the administrator option if your route requires mount permissions. That option uses `pkexec` and a working desktop polkit agent. Native file dialogs use the desktop portal.
+The desktop app uses the same conversion engines as the command line. Partition conversion and recovery use `pkexec` and require a desktop polkit agent. For image conversions, enable administrator permissions when the route needs to mount a filesystem. The NTFS to ext4 image route creates an output file.
