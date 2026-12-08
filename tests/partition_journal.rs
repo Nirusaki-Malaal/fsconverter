@@ -493,10 +493,10 @@ fn killed_conversion_child() {
             .unwrap();
     assert_eq!(Path::new(backing.trim_end()), disk);
     use ext4_to_ntfs::image::partition_conversion;
-    if std::env::var("FSCONVERTER_CRASH_PHASE").as_deref() == Ok("ntfs-trailer") {
-        partition_conversion::ext4_to_ntfs(&partition).unwrap();
-    } else {
-        partition_conversion::ext4_to_btrfs(&partition).unwrap();
+    match std::env::var("FSCONVERTER_CRASH_PHASE").as_deref() {
+        Ok("ntfs-trailer") => partition_conversion::ext4_to_ntfs(&partition).unwrap(),
+        Ok("ext4-mid-merge") => partition_conversion::btrfs_to_ext4(&partition).unwrap(),
+        _ => partition_conversion::ext4_to_btrfs(&partition).unwrap(),
     }
 }
 
@@ -506,6 +506,7 @@ fn killed_conversion_recovers_after_kernel_claims_are_released() {
     check_process_interruption("staging");
     check_process_interruption("merge");
     check_process_interruption("mid-merge");
+    check_process_interruption("ext4-mid-merge");
     check_process_interruption("ntfs-trailer");
 }
 
@@ -521,13 +522,29 @@ fn check_process_interruption(phase: &str) {
     std::fs::create_dir(&tree).unwrap();
     let payload = b"durable across SIGKILL";
     std::fs::write(tree.join("payload"), payload).unwrap();
-    checked(
-        Command::new("mkfs.ext4")
-            .args(["-q", "-b", "4096", "-d"])
-            .arg(tree)
-            .arg(&partition)
-            .arg("32768"),
-    );
+    if phase == "ext4-mid-merge" {
+        checked(
+            Command::new("mkfs.btrfs")
+                .args([
+                    "-q",
+                    "-K",
+                    "--mixed",
+                    "--byte-count",
+                    "134217728",
+                    "--rootdir",
+                ])
+                .arg(tree)
+                .arg(&partition),
+        );
+    } else {
+        checked(
+            Command::new("mkfs.ext4")
+                .args(["-q", "-b", "4096", "-d"])
+                .arg(tree)
+                .arg(&partition)
+                .arg("32768"),
+        );
+    }
 
     let tools = fixture.path().join("tools");
     std::fs::create_dir(&tools).unwrap();
@@ -540,12 +557,12 @@ case "$FSCONVERTER_CRASH_PHASE:$1:$*" in
         kill -KILL "$PPID"
         exit 97
         ;;
-    "mid-merge:remove:"*"-snapshot")
+    *"mid-merge:remove:"*"-snapshot")
         for name; do :; done
         "$FSCONVERTER_REAL_DMSETUP" status "$name" |
             awk '$3 == "snapshot" {split($4, usage, "/"); print usage[1] - $5}' > "$FSCONVERTER_CRASH_PENDING"
         ;;
-    "mid-merge:create:"*" snapshot-merge "*)
+    *"mid-merge:create:"*" snapshot-merge "*)
         set -efu
         dm=$FSCONVERTER_REAL_DMSETUP
         name=
@@ -672,7 +689,7 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
         // was merged. It may be regenerated from the validated bounded copy.
         block.write_all_at(&[0xa5; 256], 256 * MIB - 512).unwrap();
         block.sync_all().unwrap();
-    } else if phase == "mid-merge" {
+    } else if phase.ends_with("mid-merge") {
         let pending = std::fs::read_to_string(&pending_file).unwrap();
         let sectors: Vec<u64> = pending
             .split_whitespace()
@@ -714,6 +731,16 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
         Filesystem::Ntfs.check(&partition).unwrap();
         assert_eq!(
             checked(Command::new("ntfscat").arg(&partition).arg("/payload")),
+            payload
+        );
+    } else if phase == "ext4-mid-merge" {
+        Filesystem::Ext4.check(&partition).unwrap();
+        assert_eq!(
+            checked(
+                Command::new("debugfs")
+                    .args(["-R", "cat /payload"])
+                    .arg(&partition)
+            ),
             payload
         );
     } else {
@@ -782,4 +809,104 @@ fn ext4_to_ntfs_partition_preserves_geometry_and_contents() {
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table
     );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
+fn btrfs_to_ext4_partition_preserves_data_and_survives_snapshot_overflow() {
+    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+    use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+
+    for partition_mib in [129, 256] {
+        let (fixture, disk, _device, partition) = gpt_fixture(partition_mib);
+        let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+        let tree = fixture.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let payload = vec![0x5a; 4 * MIB as usize];
+        std::fs::write(tree.join("payload"), &payload).unwrap();
+        std::fs::hard_link(tree.join("payload"), tree.join("alias")).unwrap();
+        std::os::unix::fs::symlink("payload", tree.join("symlink")).unwrap();
+        xattr::set(tree.join("payload"), "user.marker", b"from Btrfs").unwrap();
+        checked(
+            Command::new("mkfs.btrfs")
+                .args([
+                    "-q",
+                    "-K",
+                    "--mixed",
+                    "--byte-count",
+                    "134217728",
+                    "--rootdir",
+                ])
+                .arg(tree)
+                .arg(&partition),
+        );
+
+        let mut mirror = [0; 8];
+        let mirror_offset = 64 * MIB + 0x40;
+        open(&partition)
+            .read_exact_at(&mut mirror, mirror_offset)
+            .unwrap();
+        assert_eq!(&mirror, b"_BHRfS_M");
+
+        let layout = partition_preflight::btrfs_to_ext4(&partition).unwrap();
+        assert_eq!(layout.snapshot_range().start, 128 * MIB);
+        if partition_mib == 129 {
+            let mut before = vec![0; 128 * MIB as usize];
+            open(&partition).read_exact_at(&mut before, 0).unwrap();
+            assert!(partition_conversion::btrfs_to_ext4(&partition).is_err());
+            assert!(status(&partition).contains("The merge was not started"));
+            assert_eq!(
+                partition_conversion::recover(&partition).unwrap(),
+                RecoveryOutcome::StagingDiscarded
+            );
+            let mut after = vec![0; before.len()];
+            open(&partition).read_exact_at(&mut after, 0).unwrap();
+            assert!(
+                before == after,
+                "the failed snapshot must leave every source byte intact"
+            );
+            Filesystem::Btrfs.check(&partition).unwrap();
+        } else {
+            partition_conversion::btrfs_to_ext4(&partition).unwrap();
+            assert!(
+                status(&partition).contains("Recorded conversion from btrfs to ext4 is complete")
+            );
+            assert_eq!(Filesystem::detect(&partition).unwrap(), Filesystem::Ext4);
+            Filesystem::Ext4.check(&partition).unwrap();
+            open(&partition)
+                .read_exact_at(&mut mirror, mirror_offset)
+                .unwrap();
+            assert_ne!(&mirror, b"_BHRfS_M");
+
+            assert_eq!(
+                checked(
+                    Command::new("debugfs")
+                        .args(["-R", "cat /payload"])
+                        .arg(&partition)
+                ),
+                payload
+            );
+            let mountpoint = fixture.path().join("output");
+            std::fs::create_dir(&mountpoint).unwrap();
+            checked(
+                Command::new("mount")
+                    .args(["-t", "ext4", "-o", "ro,noload,nodev,nosuid,noexec"])
+                    .arg(&partition)
+                    .arg(&mountpoint),
+            );
+            let payload_inode =
+                std::fs::metadata(mountpoint.join("payload")).map(|meta| meta.ino());
+            let alias_inode = std::fs::metadata(mountpoint.join("alias")).map(|meta| meta.ino());
+            let symlink = std::fs::read_link(mountpoint.join("symlink"));
+            let attribute = xattr::get(mountpoint.join("payload"), "user.marker");
+            checked(Command::new("umount").arg(mountpoint));
+            assert_eq!(payload_inode.unwrap(), alias_inode.unwrap());
+            assert_eq!(symlink.unwrap(), Path::new("payload"));
+            assert_eq!(attribute.unwrap().as_deref(), Some(&b"from Btrfs"[..]));
+        }
+        assert_eq!(
+            checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+            table
+        );
+    }
 }

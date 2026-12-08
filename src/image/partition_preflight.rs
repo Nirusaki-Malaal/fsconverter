@@ -27,15 +27,7 @@ pub(super) fn check_ext4_partition(
     partition: &Partition,
     destination: Filesystem,
 ) -> io::Result<Layout> {
-    require_snapshot_alignment(&partition.file, CHUNK)?;
-    let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
-    if journal.inspect()? != Recovery::Empty {
-        return Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            "partition has a conversion journal; run partition-converter status first",
-        ));
-    }
-
+    check_available(partition)?;
     let source = read_ext4_layout(&partition.file)?;
     if source.filesystem_bytes > partition.bytes
         || partition.bytes - source.filesystem_bytes < JOURNAL_BYTES + 3 * CHUNK
@@ -109,4 +101,87 @@ pub(super) fn check_ext4_partition(
             .stdin(probe()?),
     )?;
     Ok(layout)
+}
+
+/// Check the Btrfs geometry and reject a pending log before reserving snapshot space.
+pub fn btrfs_to_ext4(path: &Path) -> io::Result<Layout> {
+    check_btrfs_partition(&Partition::open(path)?)
+}
+
+pub(super) fn check_btrfs_partition(partition: &Partition) -> io::Result<Layout> {
+    use std::os::fd::AsRawFd;
+
+    check_available(partition)?;
+    let pinned = format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        partition.file.as_raw_fd()
+    );
+    let device = Path::new(&pinned);
+    if Filesystem::detect(device)? != Filesystem::Btrfs {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a Btrfs partition",
+        ));
+    }
+    let result = capture(
+        Command::new("btrfs")
+            .args(["inspect-internal", "dump-super"])
+            .arg(device),
+    )?;
+    let report = std::str::from_utf8(&result.stdout).map_err(io::Error::other)?;
+    let field = |key: &str| -> io::Result<u64> {
+        let mut matches = report.lines().filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            if columns.next()? != key {
+                return None;
+            }
+            columns.next()?.parse::<u64>().ok()
+        });
+        match (matches.next(), matches.next()) {
+            (Some(value), None) if value > 0 => Ok(value),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid Btrfs geometry field {key}"),
+            )),
+        }
+    };
+    if field("num_devices")? != 1
+        || !report.lines().any(|line| {
+            let mut columns = line.split_whitespace();
+            columns.next() == Some("log_root") && columns.next() == Some("0")
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "expected a single Btrfs device with no pending tree log",
+        ));
+    }
+    let bytes = field("dev_item.total_bytes")?;
+    if bytes != field("total_bytes")? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Btrfs device and filesystem sizes differ",
+        ));
+    }
+    if bytes > partition.bytes || partition.bytes - bytes < JOURNAL_BYTES + 3 * CHUNK {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "Btrfs leaves no usable snapshot and journal space in the partition tail",
+        ));
+    }
+    Layout::new(partition.bytes, bytes)
+}
+
+fn check_available(partition: &Partition) -> io::Result<()> {
+    require_snapshot_alignment(&partition.file, CHUNK)?;
+    let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
+    if journal.inspect()? != Recovery::Empty {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "partition has a conversion journal; run partition-converter status first",
+        ));
+    }
+
+    Ok(())
 }

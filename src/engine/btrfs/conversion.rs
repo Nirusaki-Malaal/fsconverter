@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -417,17 +417,84 @@ fn ntfs_to_btrfs(
     original.close()
 }
 
-fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
-    btrfs::ensure_no_subvolumes(source)?;
-    let to_ntfs = options.destination == Filesystem::Ntfs;
-    if to_ntfs {
-        check_ntfs_entries(source, options.allow_skipped)?;
+pub(crate) fn stage_btrfs_to_ext4(source: &Path, snapshot: &Path) -> io::Result<()> {
+    let origin = source.metadata()?;
+    let target = snapshot.metadata()?;
+    if !origin.file_type().is_block_device()
+        || !target.file_type().is_block_device()
+        || origin.rdev() == target.rdev()
+        || capture(Command::new("blockdev").arg("--getro").arg(source))?.stdout != b"1\n"
+    {
+        return Err(invalid(
+            "expected a read-only source and a separate snapshot device",
+        ));
     }
-    super::protection::check_btrfs_flags(source, to_ntfs, options.allow_lossy_metadata)?;
-    if to_ntfs && !options.allow_lossy_metadata {
+    let size = File::open(source)?.seek(SeekFrom::End(0))?;
+    if size != File::open(snapshot)?.seek(SeekFrom::End(0))? {
+        return Err(invalid("source and snapshot sizes differ"));
+    }
+    Filesystem::Btrfs.check(source)?;
+    if btrfs::has_btrfs_quotas(source)? {
+        return Err(invalid(
+            "Btrfs quota configuration cannot be retained by direct conversion",
+        ));
+    }
+    let label = read_label(source)?;
+    Filesystem::Ext4.validate_label(&label)?;
+    let mut original = LoopMount::open_device(source, Filesystem::Btrfs, false)?;
+    check_export_tree(original.path(), Filesystem::Ext4, false, false)?;
+
+    // Remove the old signatures from the snapshot only. Otherwise the
+    // formatter could refuse it or leave the output ambiguous to probing.
+    let staged = File::options().read(true).write(true).open(snapshot)?;
+    for superblock in [64 << 10, 64 << 20, 256 << 30] {
+        let magic_offset = superblock + 0x40;
+        if magic_offset + 8 <= size {
+            let mut magic = [0; 8];
+            staged.read_exact_at(&mut magic, magic_offset)?;
+            if &magic == b"_BHRfS_M" {
+                staged.write_all_at(&[0; 8], magic_offset)?;
+            }
+        }
+    }
+    staged.sync_all()?;
+    let times = populate_ext4(original.path(), snapshot, size, &label, Filesystem::Ext4)?;
+    super::timestamps::apply(snapshot, &times)?;
+    original.close()?;
+    if Filesystem::detect(snapshot)? != Filesystem::Ext4 {
+        return Err(invalid(
+            "snapshot does not contain an unambiguous ext4 filesystem",
+        ));
+    }
+    Filesystem::Ext4.check_output_label(snapshot, &label)?;
+    Filesystem::Ext4.check(snapshot)
+}
+
+fn check_btrfs_tree(source: &Path, options: &Options) -> io::Result<()> {
+    check_export_tree(
+        source,
+        options.destination,
+        options.allow_skipped,
+        options.allow_lossy_metadata,
+    )
+}
+
+fn check_export_tree(
+    source: &Path,
+    destination: Filesystem,
+    allow_skipped: bool,
+    allow_lossy_metadata: bool,
+) -> io::Result<()> {
+    btrfs::ensure_no_subvolumes(source)?;
+    let to_ntfs = destination == Filesystem::Ntfs;
+    if to_ntfs {
+        check_ntfs_entries(source, allow_skipped)?;
+    }
+    super::protection::check_btrfs_flags(source, to_ntfs, allow_lossy_metadata)?;
+    if to_ntfs && !allow_lossy_metadata {
         super::reservations::transfer(source, None)?;
     }
-    super::timestamps::preflight(source, options.destination)?;
+    super::timestamps::preflight(source, destination)?;
     Ok(())
 }
 
@@ -559,7 +626,11 @@ fn populate_ext4(
 ) -> io::Result<TimestampManifest> {
     let inodes = (count_ext4_inodes(source)? + 128).max(size / 16384);
     ext4::format(image, label, inodes, ext4::Population::MountedCopy)?;
-    let mut converted = LoopMount::open(image, Filesystem::Ext4, true)?;
+    let mut converted = if image.metadata()?.file_type().is_block_device() {
+        LoopMount::open_device(image, Filesystem::Ext4, true)?
+    } else {
+        LoopMount::open(image, Filesystem::Ext4, true)?
+    };
     fs::remove_dir(converted.path().join("lost+found"))?;
     sync_tree(source, converted.path(), TreeAttributes::BtrfsExport)?;
     if destination == Filesystem::Ext4 {

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -126,8 +126,9 @@ pub fn collect(
 }
 
 pub fn apply(image: &Path, times: &HashMap<u32, InodeTimes>) -> io::Result<()> {
-    let file = File::open(image)?;
-    let reader = Ext4Reader::open(&file, file.metadata()?.len())?;
+    let mut file = File::open(image)?;
+    let size = file.seek(SeekFrom::End(0))?;
+    let reader = Ext4Reader::open(&file, size)?;
     let script = tempfile::NamedTempFile::new_in(
         image
             .parent()

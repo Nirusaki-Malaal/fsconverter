@@ -91,6 +91,11 @@ where
         })
     }
 
+    /// Check the bounded origin before the transaction writes its first record.
+    pub(super) fn check_origin(&self) -> io::Result<()> {
+        self.transaction.source.check(self.origin.path())
+    }
+
     /// Release the kernel claims. A cleanup error is reported to the caller.
     pub fn close(mut self) -> io::Result<()> {
         self.store.close()?;
