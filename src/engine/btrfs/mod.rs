@@ -7,7 +7,7 @@ mod timestamps;
 mod tree_metadata;
 mod xattr_geometry;
 
-pub use conversion::run;
+pub use conversion::{run, stage_ext4_partition};
 
 use std::io;
 use std::path::PathBuf;

@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileExt, FileTypeExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -240,6 +240,9 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
     std::fs::create_dir(&tree).unwrap();
     let payload = b"recover direct partition payload";
     std::fs::write(tree.join("payload"), payload).unwrap();
+    std::fs::hard_link(tree.join("payload"), tree.join("hardlink")).unwrap();
+    std::os::unix::fs::symlink("payload", tree.join("symlink")).unwrap();
+    xattr::set(tree.join("payload"), "user.test", b"partition metadata").unwrap();
     checked(
         Command::new("mkfs.ext4")
             .args(["-q", "-b", "4096", "-d"])
@@ -248,6 +251,11 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
             .arg("32768"),
     );
 
+    let check = ext4_to_ntfs::engine::btrfs::stage_ext4_partition(&partition, &partition);
+    assert!(check
+        .unwrap_err()
+        .to_string()
+        .contains("requires a read-only source mapping"));
     let block = open(&partition);
     let partition_id = [0x11; 16];
     let mut operation_id = [0xa7; 16];
@@ -269,13 +277,7 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
     let restore = fixture.path().join("restored");
     std::fs::create_dir(&restore).unwrap();
     let stage = |source: &Path, target: &Path| {
-        Filesystem::Ext4.check(source)?;
-        checked(
-            Command::new("btrfs-convert")
-                .arg("--no-progress")
-                .arg(target),
-        );
-        Filesystem::Btrfs.check(target)?;
+        ext4_to_ntfs::engine::btrfs::stage_ext4_partition(source, target)?;
         if interrupted_stage.replace(false) {
             return Err(io::Error::other("test stopped before merge intent"));
         }
@@ -290,11 +292,19 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
         }
         checked(
             Command::new("btrfs")
-                .args(["restore"])
+                .args(["restore", "-S", "-x"])
                 .arg(target)
                 .arg(&restore),
         );
         assert_eq!(std::fs::read(restore.join("payload"))?, payload);
+        assert_eq!(
+            std::fs::read_link(restore.join("symlink"))?,
+            Path::new("payload")
+        );
+        assert_eq!(
+            xattr::get(restore.join("payload"), "user.test")?.as_deref(),
+            Some(&b"partition metadata"[..])
+        );
         Ok(())
     };
     let mut backend = DeviceSnapshot::claim(&block, tx, stage, verify).unwrap();
@@ -349,6 +359,114 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
     backend.close().unwrap();
     assert_eq!(journal.inspect().unwrap(), Recovery::Complete(tx));
     Filesystem::Btrfs.check(&partition).unwrap();
+    let mountpoint = fixture.path().join("published");
+    std::fs::create_dir(&mountpoint).unwrap();
+    checked(
+        Command::new("mount")
+            .args([
+                "-t",
+                "btrfs",
+                "-o",
+                "ro,rescue=nologreplay,nodev,nosuid,noexec",
+            ])
+            .arg(&partition)
+            .arg(&mountpoint),
+    );
+    let inode = std::fs::metadata(mountpoint.join("payload")).map(|meta| meta.ino());
+    let alias = std::fs::metadata(mountpoint.join("hardlink")).map(|meta| meta.ino());
+    let native_recovery = mountpoint.join("ext2_saved").try_exists();
+    checked(Command::new("umount").arg(mountpoint));
+    assert_eq!(inode.unwrap(), alias.unwrap());
+    assert!(!native_recovery.unwrap());
+
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
+fn partition_entry_point_discards_staging_and_converts() {
+    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+    use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+
+    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let tree = fixture.path().join("input");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("payload"), b"partition entry point").unwrap();
+    checked(
+        Command::new("mkfs.ext4")
+            .args(["-q", "-b", "4096", "-d"])
+            .arg(&tree)
+            .arg(&partition)
+            .arg("32768"),
+    );
+
+    let tx = Transaction {
+        partition_id: [0x11; 16],
+        operation_id: [0xff; 16],
+        layout: partition_preflight::ext4_to_btrfs(&partition).unwrap(),
+        source: Filesystem::Ext4,
+        destination: Filesystem::Btrfs,
+    };
+    Journal::new(&open(&partition), 256 * MIB, tx.partition_id)
+        .unwrap()
+        .begin(tx)
+        .unwrap();
+    assert_eq!(
+        partition_conversion::recover(&partition).unwrap(),
+        RecoveryOutcome::StagingDiscarded
+    );
+    assert_eq!(
+        checked(
+            Command::new("debugfs")
+                .args(["-R", "cat /payload"])
+                .arg(&partition)
+        ),
+        b"partition entry point"
+    );
+
+    checked(
+        Command::new("debugfs")
+            .args(["-w", "-R", "mkdir /ext2_saved"])
+            .arg(&partition),
+    );
+    let error = partition_conversion::ext4_to_btrfs(&partition).unwrap_err();
+    assert!(
+        error.to_string().contains("already contains ext2_saved"),
+        "{error}"
+    );
+    assert!(status(&partition).contains("The merge was not started"));
+    assert_eq!(
+        partition_conversion::recover(&partition).unwrap(),
+        RecoveryOutcome::StagingDiscarded
+    );
+    checked(
+        Command::new("debugfs")
+            .args(["-w", "-R", "rmdir /ext2_saved"])
+            .arg(&partition),
+    );
+
+    partition_conversion::ext4_to_btrfs(&partition).unwrap();
+    assert_eq!(
+        partition_conversion::recover(&partition).unwrap(),
+        RecoveryOutcome::NothingPending
+    );
+    assert!(status(&partition).contains("Recorded conversion from ext4 to btrfs is complete"));
+    let restore = fixture.path().join("output");
+    std::fs::create_dir(&restore).unwrap();
+    checked(
+        Command::new("btrfs")
+            .arg("restore")
+            .arg(&partition)
+            .arg(&restore),
+    );
+    assert_eq!(
+        std::fs::read(restore.join("payload")).unwrap(),
+        b"partition entry point"
+    );
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table

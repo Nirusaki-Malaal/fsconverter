@@ -131,12 +131,21 @@ where
     fn stage_verified(&mut self, transaction: Transaction) -> io::Result<()> {
         self.verify_transaction(transaction)?;
         self.reset_store()?;
+        // The snapshot claims the origin device. Mount a separate read-only
+        // mapping to compare source contents without taking that same claim.
+        let sectors = transaction.layout.snapshot_range().start / SECTOR;
+        let origin = mapping_device(&self.origin)?;
+        let mut view = Mapping::create_readonly(
+            format!("{}-source-view", self.name),
+            &format!("0 {sectors} linear {origin} 0"),
+        )?;
         let mut snapshot = self.map_snapshot("snapshot")?;
-        (self.stage)(self.origin.path(), snapshot.path())?;
+        (self.stage)(view.path(), snapshot.path())?;
         File::open(snapshot.path())?.sync_all()?;
         // Query the kernel after writing and flushing. An overflowed store is invalid.
         snapshot_usage(&snapshot.status()?, "snapshot")?;
         snapshot.close()?;
+        view.close()?;
         File::open(self.store.path())?.sync_all()
     }
 
@@ -218,18 +227,23 @@ struct Mapping {
 
 impl Mapping {
     fn create(name: String, table: &str) -> io::Result<Self> {
+        Self::open(name, table, false)
+    }
+
+    fn create_readonly(name: String, table: &str) -> io::Result<Self> {
+        Self::open(name, table, true)
+    }
+
+    fn open(name: String, table: &str, readonly: bool) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("fsconverter-map-")
             .tempdir_in("/dev")?;
-        capture(Command::new("dmsetup").args([
-            "create",
-            "--noudevrules",
-            "-M",
-            "0600",
-            &name,
-            "--table",
-            table,
-        ]))?;
+        let mut create = Command::new("dmsetup");
+        create.args(["create", "--noudevrules", "-M", "0600"]);
+        if readonly {
+            create.arg("--readonly");
+        }
+        capture(create.args([&name, "--table", table]))?;
         let mapping = Self {
             path: directory.path().join("device"),
             _directory: directory,

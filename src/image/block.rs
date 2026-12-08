@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
@@ -93,6 +94,20 @@ impl Partition {
             ));
         }
         Ok(Self { file, bytes, id })
+    }
+
+    // Device mapper takes the exclusive kernel claim itself. Reopen the
+    // pinned device without O_EXCL so that it can take over the claim.
+    pub fn into_writable(mut self) -> io::Result<Self> {
+        let reopened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?;
+        if reopened.metadata()?.rdev() != self.file.metadata()?.rdev() {
+            return Err(io::Error::other("partition changed while reopening it"));
+        }
+        self.file = reopened;
+        Ok(self)
     }
 }
 

@@ -19,7 +19,10 @@ const MIN_NATIVE_SIZE: u64 = 112 * 1024 * 1024;
 /// Resolve geometry before any writable mapping is set up. A successful check
 /// still requires staging and verification before the source can be modified.
 pub fn ext4_to_btrfs(path: &Path) -> io::Result<Layout> {
-    let partition = Partition::open(path)?;
+    check_ext4_partition(&Partition::open(path)?)
+}
+
+pub(super) fn check_ext4_partition(partition: &Partition) -> io::Result<Layout> {
     require_snapshot_alignment(&partition.file, CHUNK)?;
     let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
     if journal.inspect()? != Recovery::Empty {

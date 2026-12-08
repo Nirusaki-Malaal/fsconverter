@@ -270,6 +270,19 @@ fn native_ext4_to_btrfs(
     if restore_xattrs || layout.ro_compat & EXT4_RO_COMPAT_QUOTA != 0 {
         ext4::check(staged.path())?;
     }
+    run_native_conversion(staged.path(), label, nodesize, restore_xattrs)?;
+    let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
+    verify_native_conversion(original.path(), converted.path(), label, restore_xattrs)?;
+    converted.close()?;
+    original.close()
+}
+
+fn run_native_conversion(
+    target: &Path,
+    label: &str,
+    nodesize: usize,
+    restore_xattrs: bool,
+) -> io::Result<()> {
     let mut convert = Command::new("btrfs-convert");
     convert.arg("--no-progress");
     if nodesize > DEFAULT_BTRFS_NODE_SIZE {
@@ -282,37 +295,65 @@ fn native_ext4_to_btrfs(
     if !label.is_empty() {
         convert.arg("--label").arg(label);
     }
-    run_tool(convert.arg(staged.path()))?;
+    run_tool(convert.arg(target))
+}
 
-    let mut converted = LoopMount::open(staged.path(), Filesystem::Btrfs, true)?;
-    super::protection::clear_write_protection(converted.path())?;
+fn verify_native_conversion(
+    original: &Path,
+    converted: &Path,
+    label: &str,
+    restore_xattrs: bool,
+) -> io::Result<()> {
+    super::protection::clear_write_protection(converted)?;
     // The old filesystem is still available at the source pathname until publish.
     // Remove the tool-created rollback subvolume so the result can convert back
     // using its current files, including edits made after conversion.
     run_tool(
         Command::new("btrfs")
             .args(["subvolume", "delete"])
-            .arg(converted.path().join("ext2_saved")),
+            .arg(converted.join("ext2_saved")),
     )?;
     run_tool(
         Command::new("btrfs")
             .args(["filesystem", "label"])
-            .arg(converted.path())
+            .arg(converted)
             .arg(label),
     )?;
     if restore_xattrs {
-        restore_posix_attributes(original.path(), converted.path())?;
+        restore_posix_attributes(original, converted)?;
     }
-    super::reservations::transfer(original.path(), Some(converted.path()))?;
+    super::reservations::transfer(original, Some(converted))?;
     super::tree_metadata::restore(
-        original.path(),
-        converted.path(),
+        original,
+        converted,
         super::tree_metadata::restore_posix_times,
     )?;
-    verify_tree(original.path(), converted.path(), TreeAttributes::Posix)?;
-    super::protection::preserve(original.path(), converted.path())?;
+    verify_tree(original, converted, TreeAttributes::Posix)?;
+    super::protection::preserve(original, converted)
+}
+
+/// Convert and verify a bounded, writable snapshot. The source block device
+/// must remain unchanged and the caller owns both mappings for the full call.
+pub fn stage_ext4_partition(source: &Path, snapshot: &Path) -> io::Result<()> {
+    let readonly = capture(Command::new("blockdev").arg("--getro").arg(source))?;
+    if readonly.stdout != b"1\n" {
+        return Err(invalid(
+            "direct conversion requires a read-only source mapping",
+        ));
+    }
+    let label = read_label(source)?;
+    Filesystem::Btrfs.validate_label(&label)?;
+    ext4::check(source)?;
+    let mut original = LoopMount::open_device(source, Filesystem::Ext4, false)?;
+    super::protection::check_ext4_flags(original.path(), false)?;
+    check_native_recovery_name(original.path())?;
+    run_native_conversion(snapshot, &label, DEFAULT_BTRFS_NODE_SIZE, false)?;
+    let mut converted = LoopMount::open_device(snapshot, Filesystem::Btrfs, true)?;
+    verify_native_conversion(original.path(), converted.path(), &label, false)?;
     converted.close()?;
-    original.close()
+    original.close()?;
+    Filesystem::Btrfs.check_output_label(snapshot, &label)?;
+    Filesystem::Btrfs.check(snapshot)
 }
 
 fn remove_staged_ext4_xattrs(image: &Path) -> io::Result<()> {
