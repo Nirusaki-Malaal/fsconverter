@@ -5,7 +5,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::filesystems::ext4::timestamp_edit::{apply_script, record_timestamps};
+use crate::filesystems::ext4::timestamp_edit::{
+    apply_script, inode_edit_script, record_timestamps,
+};
 use crate::filesystems::ext4::{Ext4Reader, InodeTime, InodeTimes};
 use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
 
@@ -133,11 +135,7 @@ pub fn apply(image: &Path, times: &HashMap<u32, InodeTimes>) -> io::Result<()> {
     let mut file = File::open(image)?;
     let size = file.seek(SeekFrom::End(0))?;
     let reader = Ext4Reader::open(&file, size)?;
-    let script = tempfile::NamedTempFile::new_in(
-        image
-            .parent()
-            .ok_or_else(|| io::Error::other("missing staging directory"))?,
-    )?;
+    let script = inode_edit_script(image)?;
     let mut commands = BufWriter::new(script.as_file());
     let mut updates = Vec::new();
     for (&inode, &desired) in times {

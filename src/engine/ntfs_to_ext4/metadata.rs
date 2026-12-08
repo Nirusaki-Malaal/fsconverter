@@ -2,13 +2,12 @@ use crate::adapters::Filesystem;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
-use std::os::unix::{
-    ffi::OsStrExt,
-    fs::{FileTypeExt, MetadataExt},
-};
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
-use crate::filesystems::ext4::timestamp_edit::{apply_script, record_timestamps};
+use crate::filesystems::ext4::timestamp_edit::{
+    apply_script, inode_edit_script, record_timestamps,
+};
 use crate::filesystems::ext4::{Ext4Reader, InodeTimes};
 use crate::filesystems::ntfs::{dos_attributes, times as ntfs_times};
 use crate::image::inode_pairs::InodePairs;
@@ -99,12 +98,7 @@ pub fn copy_and_verify(
     verify_data: bool,
 ) -> io::Result<()> {
     let reader = Ext4Reader::open(image, image.seek(SeekFrom::End(0))?)?;
-    let script_dir = if image.metadata()?.file_type().is_block_device() {
-        Path::new("/dev/shm")
-    } else {
-        image_path.parent().expect("absolute staging file")
-    };
-    let mut script = tempfile::NamedTempFile::new_in(script_dir)?;
+    let mut script = inode_edit_script(image_path)?;
     let mut commands = BufWriter::new(script.as_file_mut());
     let mut pending = vec![(root.to_path_buf(), EXT4_ROOT)];
     let mut new_times = Vec::new();

@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -33,6 +34,19 @@ pub fn apply_script(image_path: &Path, script: &Path) -> io::Result<Output> {
         )));
     }
     Ok(output)
+}
+
+pub(crate) fn inode_edit_script(image: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let directory = if image.metadata()?.file_type().is_block_device() {
+        // Device node directories can be on a small devtmpfs. Partition edits
+        // need scratch space only until the snapshot is verified.
+        Path::new("/dev/shm")
+    } else {
+        image
+            .parent()
+            .ok_or_else(|| io::Error::other("missing staging directory"))?
+    };
+    tempfile::NamedTempFile::new_in(directory)
 }
 
 pub fn record_timestamps(
