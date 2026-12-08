@@ -1,58 +1,21 @@
-use std::os::unix::{
-    ffi::OsStrExt,
-    fs::{FileTypeExt, MetadataExt},
-};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
-use std::{fs, io, thread};
+use std::{fs, io};
 
 use crate::image::io::{capture, run_tool};
 
 use crate::adapters::Filesystem;
 
-pub struct LoopMount {
+pub struct DeviceMount {
     directory: tempfile::TempDir,
     device: PathBuf,
-    image: Option<PathBuf>,
     mounted: bool,
-    attached: bool,
 }
 
-impl LoopMount {
-    pub fn open(path: &Path, filesystem: Filesystem, writable: bool) -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("converter-mount-")
-            .tempdir()?;
-        let mut attach = Command::new("losetup");
-        attach.args(["--find", "--show"]);
-        if !writable {
-            attach.arg("--read-only");
-        }
-        let dev = capture(attach.arg("--").arg(path))?;
-        let device = PathBuf::from(
-            String::from_utf8(dev.stdout)
-                .map_err(|_| io::Error::other("invalid loop device returned by losetup"))?
-                .trim(),
-        );
-        let mut mount = Self {
-            directory,
-            device,
-            image: Some(path.to_owned()),
-            mounted: false,
-            attached: true,
-        };
-
-        mount.mount(filesystem, writable)?;
-        // Linux keeps an in-use loop device until its mount closes, then
-        // removes it automatically. This also covers a later forced stop.
-        run_tool(Command::new("losetup").arg("-d").arg(&mount.device))?;
-        mount.attached = false;
-        Ok(mount)
-    }
-
+impl DeviceMount {
     /// Mount a device owned by the caller. Unmount on close and leave the mapper alone.
-    pub fn open_device(path: &Path, filesystem: Filesystem, writable: bool) -> io::Result<Self> {
+    pub fn open(path: &Path, filesystem: Filesystem, writable: bool) -> io::Result<Self> {
         if !path.metadata()?.file_type().is_block_device() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -64,9 +27,7 @@ impl LoopMount {
                 .prefix("converter-mount-")
                 .tempdir()?,
             device: path.to_owned(),
-            image: None,
             mounted: false,
-            attached: false,
         };
         mount.mount(filesystem, writable)?;
         Ok(mount)
@@ -140,55 +101,15 @@ impl LoopMount {
             run_tool(Command::new("umount").arg(self.path()))?;
             self.mounted = false;
         }
-        if self.attached {
-            run_tool(Command::new("losetup").arg("-d").arg(&self.device))?;
-            self.attached = false;
-        }
-        self.wait_for_detach()
-    }
-
-    fn wait_for_detach(&self) -> io::Result<()> {
-        let Some(image) = &self.image else {
-            return Ok(());
-        };
-        let device_name = self
-            .device
-            .file_name()
-            .ok_or_else(|| io::Error::other("missing loop device name"))?;
-        let backing = Path::new("/sys/block")
-            .join(device_name)
-            .join("loop/backing_file");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            match fs::read(&backing) {
-                Ok(bytes) => {
-                    let path = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-                    if path != image.as_os_str().as_bytes() {
-                        return Ok(());
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(err),
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("loop detach did not finish for {}", image.display()),
-                ));
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        Ok(())
     }
 }
 
-impl Drop for LoopMount {
+impl Drop for DeviceMount {
     fn drop(&mut self) {
         if self.close().is_err() && self.mounted {
             if run_tool(Command::new("umount").arg("-l").arg(self.path())).is_err() {
                 self.directory.disable_cleanup(true);
-            } else {
-                self.mounted = false;
-                let _ = self.close();
             }
         }
     }

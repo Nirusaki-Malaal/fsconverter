@@ -3,8 +3,8 @@ use std::path::Path;
 use ext4_to_ntfs::adapters::Filesystem;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, AnyElement, ClipboardItem, Context, ExternalPaths, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, rgb, AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 use super::{Converter, NextControl, PreviousControl, State};
@@ -22,7 +22,7 @@ const ERROR: u32 = 0xffa8ad;
 impl Converter {
     fn selection(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.controls_locked();
-        let mut form = card()
+        let form = card()
             .child(section_title("Source"))
             .child(
                 div()
@@ -39,7 +39,7 @@ impl Converter {
                             .gap_1()
                             .child(
                                 div().truncate().child(
-                                    self.image
+                                    self.partition
                                         .as_ref()
                                         .and_then(|img| img.path.file_name())
                                         .map(|name| name.to_string_lossy().into_owned())
@@ -47,40 +47,36 @@ impl Converter {
                                 ),
                             )
                             .child(div().text_sm().text_color(rgb(MUTED)).child(
-                                self.image.as_ref().map_or(
-                                    "Select a partition or open an image".into(),
+                                self.partition.as_ref().map_or(
+                                    "Select an offline partition".into(),
                                     |img| {
                                         format!(
                                             "{}  ·  {:.1} MiB",
-                                            img.filesystem,
+                                            img.filesystem.expect("selected filesystem"),
                                             img.bytes as f64 / 1_048_576.
                                         )
                                     },
                                 ),
                             ))
-                            .children(self.image.as_ref().and_then(|img| img.path.parent()).map(
-                                |parent| {
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(rgb(MUTED))
-                                        .child(display(parent))
-                                },
-                            )),
+                            .children(
+                                self.partition
+                                    .as_ref()
+                                    .and_then(|img| img.path.parent())
+                                    .map(|parent| {
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(display(parent))
+                                    }),
+                            ),
                     )
                     .child(button(
-                        "browse-image",
-                        "Open image…",
+                        "refresh-partitions",
+                        "Refresh",
                         false,
                         !locked,
-                        cx.listener(|this, _, _, cx| this.browse_image(cx)),
-                    ))
-                    .child(button(
-                        "browse-partitions",
-                        "Partitions",
-                        self.partitions.is_some(),
-                        !locked,
-                        cx.listener(|this, _, _, cx| this.browse_partitions(cx)),
+                        cx.listener(|this, _, _, cx| this.refresh_partitions(cx)),
                     )),
             )
             .children(self.partitions.as_ref().map(|devices| {
@@ -124,13 +120,7 @@ impl Converter {
                                 false,
                                 !locked && !device.mounted && device.filesystem.is_some(),
                                 cx.listener(move |this, _, _, cx| {
-                                    match crate::job::Image::from_partition(selected.clone()) {
-                                        Ok(image) => this.select_source(image),
-                                        Err(err) => {
-                                            this.state =
-                                                State::Failed(crate::job::Failure::from_error(err))
-                                        }
-                                    }
+                                    this.select_source(selected.clone());
                                     cx.notify();
                                 }),
                             ))
@@ -159,9 +149,9 @@ impl Converter {
                     .map(|(target, label)| {
                         let enabled = !locked
                             && self
-                                .image
+                                .partition
                                 .as_ref()
-                                .is_some_and(|img| img.filesystem != target);
+                                .is_some_and(|img| img.filesystem != Some(target));
                         button(
                             label,
                             label,
@@ -170,8 +160,6 @@ impl Converter {
                             cx.listener(move |this, _, _, cx| {
                                 this.target = Some(target);
                                 this.allow_loss = false;
-                                this.allow_skipped = false;
-                                this.output = None;
                                 this.clear_validation();
                                 cx.notify();
                             }),
@@ -179,68 +167,25 @@ impl Converter {
                     }),
                 ),
             );
-        if self.new_output() {
-            form = form.child(
+        form.when(self.target.is_some(), |form| {
+            form.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(
-                                self.output
-                                    .as_ref()
-                                    .map(|path| display(path))
-                                    .unwrap_or_else(|| "Choose an output image".into()),
-                            ),
-                    )
-                    .child(button(
-                        "browse-output",
-                        "Save as…",
-                        false,
-                        !locked,
-                        cx.listener(|this, _, _, cx| this.browse_output(cx)),
-                    )),
-            );
-        } else if self.target.is_some() {
-            let detail = if self.partition_selected() {
-                "Converts this partition in place. Recovery data uses space after the existing filesystem."
-            } else {
-                "Replaces this image after verification."
-            };
-            form = form.child(div().text_sm().text_color(rgb(MUTED)).child(detail));
-        }
-        form.child(div().h(px(1.)).bg(rgb(BORDER)))
-            .child(toggle(
-                "admin",
-                "Use administrator permissions",
-                self.admin,
-                !locked && !self.partition_selected(),
-                cx.listener(|this, _, _, cx| {
-                    this.admin = !this.admin;
-                    this.clear_validation();
-                    cx.notify();
-                }),
-            ))
-            .when(self.target.is_some() && if self.partition_selected() {
-                self.image.as_ref().is_some_and(|image| image.filesystem == Filesystem::Ntfs)
-            } else {
-                !self.new_output()
-            }, |form| {
-                let label = if self.partition_selected() {
-                    if self.target == Some(Filesystem::Btrfs) {
-                        "Allow replacement of Windows ownership, ACLs, creation and change times"
-                    } else {
-                        "Allow replacement of Windows ownership and ACLs"
-                    }
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Recovery data uses space after the existing filesystem."),
+            )
+        })
+        .when(
+            self.target.is_some()
+                && self
+                    .partition
+                    .as_ref()
+                    .is_some_and(|device| device.filesystem == Some(Filesystem::Ntfs)),
+            |form| {
+                let label = if self.target == Some(Filesystem::Btrfs) {
+                    "Allow replacement of Windows ownership, ACLs, creation and change times"
                 } else {
-                    "Allow metadata loss"
+                    "Allow replacement of Windows ownership and ACLs"
                 };
                 form.child(toggle(
                     "allow-loss",
@@ -253,20 +198,8 @@ impl Converter {
                         cx.notify();
                     }),
                 ))
-            })
-            .when(self.target == Some(Filesystem::Ntfs) && !self.partition_selected(), |form| {
-                form.child(toggle(
-                    "allow-skips",
-                    "Allow skipping symlinks and special files",
-                    self.allow_skipped,
-                    !locked,
-                    cx.listener(|this, _, _, cx| {
-                        this.allow_skipped = !this.allow_skipped;
-                        this.clear_validation();
-                        cx.notify();
-                    }),
-                ))
-            })
+            },
+        )
     }
 
     fn activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -279,7 +212,7 @@ impl Converter {
             ),
             State::Loading => ("Finding filesystems", "".into(), MUTED, 0.08),
             State::Running { commit, stage } => (
-                stage.label(self.partition_selected() || self.image.is_none()),
+                stage.label(),
                 if *commit {
                     "Progress by conversion stage".into()
                 } else {
@@ -404,17 +337,11 @@ impl Converter {
                 .into_any_element();
         }
         if self.confirm {
-            let prompt = if self.partition_selected() {
-                format!(
-                    "Convert {} to {} in place?",
-                    self.image.as_ref().unwrap().path.display(),
-                    self.target.unwrap(),
-                )
-            } else if self.new_output() {
-                "Create the verified output image?".into()
-            } else {
-                "Replace the selected image after verification?".into()
-            };
+            let prompt = format!(
+                "Convert {} to {} in place?",
+                self.partition.as_ref().unwrap().path.display(),
+                self.target.unwrap(),
+            );
             return div()
                 .flex()
                 .items_center()
@@ -443,9 +370,8 @@ impl Converter {
 
         let can_check = !self.controls_locked()
             && !matches!(self.state, State::Complete(_))
-            && self.image.is_some()
-            && self.target.is_some()
-            && (!self.new_output() || self.output.is_some());
+            && self.partition.is_some()
+            && self.target.is_some();
         let can_convert = !self.controls_locked() && matches!(self.state, State::Checked);
         div()
             .flex()
@@ -456,7 +382,7 @@ impl Converter {
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Offline partitions and images"),
+                    .child("Offline GPT partitions"),
             )
             .child(
                 div()
@@ -496,15 +422,6 @@ impl Render for Converter {
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &NextControl, window, _| window.focus_next()))
             .on_action(cx.listener(|_, _: &PreviousControl, window, _| window.focus_prev()))
-            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
-                if !this.controls_locked() {
-                    if let [path] = files.paths() {
-                        this.state = State::Loading;
-                        Self::load_image(path.clone(), cx);
-                        cx.notify();
-                    }
-                }
-            }))
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))

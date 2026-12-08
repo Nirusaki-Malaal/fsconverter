@@ -7,8 +7,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from partition_preview import partition
-from stress import run, sparse_image
+from partition_fixture import partition, run, sparse_image
 
 MIB = 1024**2
 FILESYSTEMS = ("ext4", "btrfs", "ntfs")

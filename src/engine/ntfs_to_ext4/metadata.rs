@@ -91,12 +91,7 @@ fn record_dos_attributes(
     Ok(Some((flags, mode)))
 }
 
-pub fn copy_and_verify(
-    root: &Path,
-    mut image: &File,
-    image_path: &Path,
-    verify_data: bool,
-) -> io::Result<()> {
+pub fn copy_and_verify(root: &Path, mut image: &File, image_path: &Path) -> io::Result<()> {
     let reader = Ext4Reader::open(image, image.seek(SeekFrom::End(0))?)?;
     let mut script = inode_edit_script(image_path)?;
     let mut commands = BufWriter::new(script.as_file_mut());
@@ -138,7 +133,7 @@ pub fn copy_and_verify(
         } else if metadata.is_symlink() {
             let destination = source_path.read_link()?;
             reader.verify_symlink(inode, destination.as_os_str().as_bytes())?;
-        } else if verify_data {
+        } else {
             reader
                 .verify_regular_file(
                     inode,
@@ -146,12 +141,6 @@ pub fn copy_and_verify(
                     &mut File::open(&source_path)?,
                     &mut buffers,
                 )
-                .map_err(|err| {
-                    io::Error::new(err.kind(), format!("{}: {err}", source_path.display()))
-                })?;
-        } else {
-            reader
-                .verify_regular_file_size(inode, metadata.len())
                 .map_err(|err| {
                     io::Error::new(err.kind(), format!("{}: {err}", source_path.display()))
                 })?;

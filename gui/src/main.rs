@@ -31,11 +31,9 @@ fn main() -> ExitCode {
     }
     let initial = match (first.as_deref(), args.next(), args.next()) {
         (None, None, None) => None,
-        (Some(flag), Some(path), None) if flag == "--image" || flag == "--partition" => {
-            Some(PathBuf::from(path))
-        }
+        (Some(flag), Some(path), None) if flag == "--partition" => Some(PathBuf::from(path)),
         _ => {
-            eprintln!("Usage: fsconverter-gui [--image PATH | --partition PATH]");
+            eprintln!("Usage: fsconverter-gui [--partition PATH]");
             return ExitCode::FAILURE;
         }
     };

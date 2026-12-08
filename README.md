@@ -1,6 +1,6 @@
 # fsconverter
 
-Convert offline GPT data partitions and filesystem images on Linux between ext4, NTFS, and Btrfs in all six directions.
+Convert offline GPT data partitions on Linux between ext4, NTFS, and Btrfs in all six directions.
 
 ## Partitions
 
@@ -27,27 +27,6 @@ sudo target/release/partition-converter recover /dev/sdX1
 
 If an abruptly stopped converter still holds the device, reboot into Linux with the partition offline and run recovery there.
 
-## Images
-
-```sh
-cargo build --release --locked
-
-# ext4 → NTFS
-sudo target/release/ext4-to-ntfs disk.img --commit --verify-data
-
-# NTFS → ext4
-sudo target/release/ntfs-to-ext4 disk.img new-ext4.img --verify-data
-
-# ext4 or NTFS → Btrfs
-sudo target/release/btrfs-converter disk.img --to btrfs --commit
-
-# Btrfs → ext4 or NTFS
-sudo target/release/btrfs-converter disk.img --to ext4 --commit
-sudo target/release/btrfs-converter disk.img --to ntfs --commit
-```
-
-Use a backed-up, unmounted image with enough free space for staging. Omit `--commit` where shown to preview the conversion. Check `--help` for options and review any metadata loss before committing.
-
 ## Code layout
 
 - `src/bin/` contains the commands and their argument parsing.
@@ -55,7 +34,7 @@ Use a backed-up, unmounted image with enough free space for staging. Omit `--com
 - `src/metadata.rs` defines the source facts used by compatibility rules.
 - `src/engine/` runs and verifies conversions.
 - `src/filesystems/` contains low-level filesystem readers and metadata helpers.
-- `src/image/` handles shared image checks, staging, and publication.
+- `src/image/` handles partition checks, snapshot merging, and recovery.
 - `tests/` contains the integration, stress, and Windows check scripts.
 
 ## Desktop app
@@ -66,6 +45,6 @@ Build and launch the Linux [GPUI](https://www.gpui.rs/) app with a current stabl
 cargo run --locked --manifest-path gui/Cargo.toml
 ```
 
-Select an offline GPT partition or open an image. Choose a target, run preflight, and review the conversion before confirming. The progress bar tracks stages. The activity panel shows tool output and error codes. Use **Recover** in the partition list to resume an interrupted merge or discard interrupted staging.
+Select an offline GPT partition. Choose a target, run preflight, and review the conversion before confirming. The progress bar tracks stages. The activity panel shows tool output and error codes. Use **Recover** in the partition list to resume an interrupted merge or discard interrupted staging.
 
-The desktop app uses the same conversion engines as the command line. Partition conversion and recovery use `pkexec` and require a desktop polkit agent. For image conversions, enable administrator permissions when the route needs to mount a filesystem. The NTFS to ext4 image route creates an output file.
+The desktop app uses the same conversion engines as the command line. Partition conversion and recovery use `pkexec` and require a desktop polkit agent.

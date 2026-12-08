@@ -182,29 +182,12 @@ fn restore(path: &Path, source_metadata: &Metadata, ranges: &[Range<u64>]) -> io
 pub fn transfer(source: &Path, destination: Option<&Path>) -> io::Result<()> {
     visit(source, |relative, stat, ranges| {
         let Some(root) = destination else {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
-                "{} has preallocated ranges. Pass --allow-lossy-metadata to convert them to NTFS sparse ranges",
-                relative.display()
-            )));
-        };
-        restore(&root.join(relative), stat, ranges)
-    })
-}
-
-pub fn check_alignment(source: &Path, block_size: u64) -> io::Result<()> {
-    visit(source, |relative, _, ranges| {
-        if ranges
-            .iter()
-            .any(|range| range.start % block_size != 0 || range.end % block_size != 0)
-        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                format!(
-                    "preallocated range on {relative:?} is not aligned to the {block_size}-byte Btrfs allocation unit"
-                ),
+                format!("{} has preallocated ranges", relative.display()),
             ));
-        }
-        Ok(())
+        };
+        restore(&root.join(relative), stat, ranges)
     })
 }
 

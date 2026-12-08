@@ -1,4 +1,4 @@
-//! Shared NTFS writing engine used by the ext4 CLI and the Btrfs export.
+//! Write NTFS metadata inside a partition snapshot.
 
 mod format;
 mod staging;
@@ -13,59 +13,12 @@ use std::time::Instant;
 use self::writer::convert_ext4_to_ntfs;
 use crate::adapters::{ext4 as ext4_adapter, ntfs, Filesystem};
 use crate::filesystems::ext4::FsNodeKind;
-use crate::image::block::open_preview;
 use crate::image::checks::ext4_quota_features;
 use crate::metadata::OmittedEntries;
 
 use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
 
 use self::writer::ConversionReport;
-
-pub const DEFAULT_TEMP_DIR: &str = "/tmp";
-
-pub enum ConversionMode {
-    DryRun,
-    Preflight {
-        allow_skipped: bool,
-        allow_lossy_metadata: bool,
-    },
-    Commit {
-        allow_skipped: bool,
-        allow_lossy_metadata: bool,
-        verify_data: bool,
-    },
-}
-
-pub fn convert(
-    target: &Path,
-    label: &str,
-    temp_dir: &Path,
-    mode: ConversionMode,
-    timestamps: Option<&TimestampManifest>,
-) -> io::Result<()> {
-    let started = Instant::now();
-    let report = match mode {
-        ConversionMode::Commit { .. } => staging::commit(target, timestamps, |file, size| {
-            convert_image(file, size, 0, target, label, temp_dir, mode, timestamps)
-        }),
-        ConversionMode::DryRun | ConversionMode::Preflight { .. } => {
-            let (mut file, start_sector) = open_preview(target)?;
-            let size = file.seek(SeekFrom::End(0))?;
-            convert_image(
-                &file,
-                size,
-                start_sector,
-                target,
-                label,
-                temp_dir,
-                mode,
-                None,
-            )
-        }
-    }?;
-    print_report(report, started);
-    Ok(())
-}
 
 /// Convert the bounded snapshot and compare its data with the read-only origin.
 pub(crate) fn stage_partition(source: &Path, snapshot: &Path, start_sector: u64) -> io::Result<()> {
@@ -114,20 +67,8 @@ fn convert_partition_snapshot(
     label: &str,
     timestamps: Option<&TimestampManifest>,
 ) -> io::Result<ConversionReport> {
-    let result = convert_image(
-        staged,
-        size,
-        start_sector,
-        snapshot,
-        label,
-        Path::new("/dev/shm"),
-        ConversionMode::Commit {
-            allow_skipped: false,
-            allow_lossy_metadata: false,
-            verify_data: true,
-        },
-        timestamps,
-    )?;
+    let started = Instant::now();
+    let result = write_snapshot(staged, size, start_sector, snapshot, label, timestamps)?;
     if result.rename_count != 0 {
         let example = result
             .renames
@@ -143,6 +84,7 @@ fn convert_partition_snapshot(
             ),
         ));
     }
+    print_report(&result, started);
     Ok(result)
 }
 
@@ -175,17 +117,14 @@ fn format_mib(bytes: u64) -> String {
     }
 }
 
-fn convert_image(
+fn write_snapshot(
     file: &File,
     dev_bytes: u64,
     part_start_sector: u64,
     target_path: &Path,
     label: &str,
-    temp_dir: &Path,
-    mode: ConversionMode,
     timestamps: Option<&TimestampManifest>,
 ) -> io::Result<ConversionReport> {
-    let dry_run = !matches!(mode, ConversionMode::Commit { .. });
     if dev_bytes < 4 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -200,14 +139,6 @@ fn convert_image(
         ));
     }
 
-    println!(
-        "Mode:   {}",
-        if dry_run {
-            "DRY-RUN (read-only simulation; pass --commit to write)"
-        } else {
-            "COMMIT (staged conversion)"
-        }
-    );
     println!(
         "Target: {} ({})",
         target_path.display(),
@@ -258,23 +189,11 @@ fn convert_image(
         if count != timestamps.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "source timestamp manifest contains entries absent from the staged image",
+                "source timestamp manifest contains entries absent from the snapshot",
             ));
         }
     }
 
-    let (allow_skipped, allow_lossy_metadata) = match mode {
-        ConversionMode::DryRun => (true, true),
-        ConversionMode::Commit {
-            allow_skipped,
-            allow_lossy_metadata,
-            ..
-        }
-        | ConversionMode::Preflight {
-            allow_skipped,
-            allow_lossy_metadata,
-        } => (allow_skipped, allow_lossy_metadata),
-    };
     let mut plan = ntfs::ExportPlan::default();
     plan.omitted = OmittedEntries {
         symlinks: scan
@@ -284,14 +203,14 @@ fn convert_image(
             .count(),
         special: scan.skipped_special,
     };
-    plan.check_omissions(allow_skipped, io::ErrorKind::Unsupported)?;
+    plan.check_omissions(io::ErrorKind::Unsupported)?;
     plan.volume_features = ext4_quota_features(scan.superblock.feature_ro_compat);
     plan.preallocated_files = scan.preallocated_files;
     plan.verity_files = scan.verity_files;
     for entry in ext4_adapter::posix_entries(&scan)? {
         plan.record_posix(entry);
     }
-    plan.check_metadata(allow_lossy_metadata, io::ErrorKind::Unsupported)?;
+    plan.check_metadata(io::ErrorKind::Unsupported)?;
     let label = ntfs::export_label(label, &scan.superblock.volume_label).to_owned();
     Filesystem::Ntfs.validate_label(&label)?;
 
@@ -306,29 +225,22 @@ fn convert_image(
     );
 
     println!("[2/3] Synthesizing NTFS 3.1 metadata in free ext4 space (part_start={part_start_sector}s)...");
-    let verify = matches!(
-        mode,
-        ConversionMode::Commit {
-            verify_data: true,
-            ..
-        }
-    );
     convert_ext4_to_ntfs(
         file,
         scan,
         &label,
         part_start_sector,
-        temp_dir,
-        dry_run,
-        verify,
+        Path::new("/dev/shm"),
+        false,
+        true,
     )
 }
 
-fn print_report(report: ConversionReport, started: Instant) {
+fn print_report(report: &ConversionReport, started: Instant) {
     let elapsed = started.elapsed();
     println!("[3/3] Done in {:.2}s!", elapsed.as_secs_f64());
     println!("------------------------------------------------------------");
-    println!("  Committed to disk:       {}", report.committed);
+    println!("  Written to snapshot:       {}", report.committed);
     println!("  Directories converted:   {}", report.dirs_converted);
     println!("  Regular files converted: {}", report.files_converted);
     println!("  Hard links preserved:    {}", report.hardlinks_preserved);

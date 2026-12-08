@@ -2,8 +2,8 @@
 name = "ext4-to-ntfs"
 version = "0.1.0"
 edition = "2021"
-default-run = "ext4-to-ntfs"
-description = "Linux filesystem image converters for ext4 and NTFS 3.1"
+default-run = "partition-converter"
+description = "In-place Linux partition conversion between ext4, NTFS, and Btrfs"
 rust-version = "1.89"
 
 [profile.release]

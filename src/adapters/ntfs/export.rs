@@ -17,14 +17,14 @@ pub(crate) struct ExportPlan {
 }
 
 impl ExportPlan {
-    pub fn check_omissions(&self, allow_skipped: bool, error: io::ErrorKind) -> io::Result<()> {
-        if allow_skipped || self.omitted == OmittedEntries::default() {
+    pub fn check_omissions(&self, error: io::ErrorKind) -> io::Result<()> {
+        if self.omitted == OmittedEntries::default() {
             return Ok(());
         }
         Err(io::Error::new(
             error,
             format!(
-                "conversion would omit {} symlinks and {} special files. Pass --allow-skipped to permit this",
+                "conversion would omit {} symlinks and {} special files",
                 self.omitted.symlinks, self.omitted.special
             ),
         ))
@@ -45,11 +45,7 @@ impl ExportPlan {
         }
     }
 
-    pub fn check_metadata(
-        &self,
-        allow_lossy_metadata: bool,
-        error: io::ErrorKind,
-    ) -> io::Result<()> {
+    pub fn check_metadata(&self, error: io::ErrorKind) -> io::Result<()> {
         let mut losses = Vec::new();
         if let Some(features) = self.volume_features {
             losses.push(format!("{features} cannot be retained"));
@@ -73,14 +69,7 @@ impl ExportPlan {
             ));
         }
         if !losses.is_empty() {
-            let message = losses.join(". ");
-            if !allow_lossy_metadata {
-                return Err(io::Error::new(
-                    error,
-                    format!("{message}. Pass --allow-lossy-metadata to permit conversion"),
-                ));
-            }
-            eprintln!("WARNING: {message}. NTFS output will omit those metadata");
+            return Err(io::Error::new(error, losses.join(". ")));
         }
         Ok(())
     }
@@ -101,7 +90,7 @@ mod tests {
     use crate::metadata::PosixMetadata;
 
     #[test]
-    fn requires_separate_consent_for_omissions_and_metadata_loss() {
+    fn rejects_omissions_and_metadata_loss() {
         let mut plan = ExportPlan::default();
         plan.omitted.symlinks = 1;
         let mut entry = PosixEntry {
@@ -117,17 +106,15 @@ mod tests {
         };
         let error = io::ErrorKind::Unsupported;
         plan.record_posix(entry);
-        assert!(plan.check_metadata(false, error).is_ok());
-        assert!(plan.check_omissions(false, error).is_err());
-        assert!(plan.check_omissions(true, error).is_ok());
+        assert!(plan.check_metadata(error).is_ok());
+        assert!(plan.check_omissions(error).is_err());
 
         entry.recovery_directory = false;
         plan.record_posix(entry);
         assert!(plan
-            .check_metadata(false, error)
+            .check_metadata(error)
             .unwrap_err()
             .to_string()
             .contains("1 inodes"));
-        assert!(plan.check_metadata(true, error).is_ok());
     }
 }

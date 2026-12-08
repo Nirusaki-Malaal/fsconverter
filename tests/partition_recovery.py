@@ -9,8 +9,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from partition_preview import partition
-from stress import run
+from partition_fixture import partition, run
 
 PAYLOAD = b"fsconverter partition recovery fixture\n"
 POLICIES = ("issued", "flushed", "partial")

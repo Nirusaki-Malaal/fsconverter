@@ -7,10 +7,8 @@ use std::process::Command;
 
 use crate::filesystems::ntfs::dos_attributes;
 use crate::filesystems::ntfs::mount::ReadOnlyMount;
-use crate::image::checks::{
-    check_ntfs_shutdown, ntfs_volume_bytes, probe_ntfs_shutdown, read_label, NTFS_SECTOR,
-};
-use crate::image::io::{capture, LockedSource};
+use crate::image::checks::{ntfs_volume_bytes, probe_ntfs_shutdown, read_label, NTFS_SECTOR};
+use crate::image::io::capture;
 
 use super::super::{invalid, Filesystem};
 
@@ -37,25 +35,11 @@ pub struct Import {
     pub entries: u64,
 }
 
-pub fn open_import(
-    source: &LockedSource,
-    probe: &Path,
-    user_mapping: Option<&Path>,
-    destination: Filesystem,
-) -> io::Result<Import> {
-    check_ntfs_shutdown(source, probe)?;
-    open_checked_import(&source.path, user_mapping, destination)
-}
-
-fn open_checked_import(
-    source: &Path,
-    user_mapping: Option<&Path>,
-    destination: Filesystem,
-) -> io::Result<Import> {
+fn open_checked_import(source: &Path, destination: Filesystem) -> io::Result<Import> {
     if destination == Filesystem::Ntfs {
         return Err(invalid("NTFS import requires a Linux destination"));
     }
-    let mount = ReadOnlyMount::open(source, user_mapping)?;
+    let mount = ReadOnlyMount::open(source)?;
     let entries = check_tree(mount.path(), destination)?;
     Ok(Import { mount, entries })
 }
@@ -102,7 +86,7 @@ pub(crate) fn prepare_partition_import(
     probe_ntfs_shutdown(snapshot)?;
     let label = read_label(source)?;
     destination.validate_label(&label)?;
-    let import = open_checked_import(source, None, destination)?;
+    let import = open_checked_import(source, destination)?;
     let zero = [0; NTFS_SECTOR as usize];
     staged.write_all_at(&zero, 0)?;
     staged.write_all_at(&zero, size - NTFS_SECTOR)?;

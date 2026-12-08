@@ -8,38 +8,19 @@ use std::path::Path;
 
 use rustix::fs::{major, minor, open, Mode, OFlags};
 
-pub(crate) fn open_preview(path: &Path) -> io::Result<(File, u64)> {
-    let (file, block) = open_readonly(path, false)?;
-    let start_sector = if block {
-        partition_geometry(&sysfs_path(file.metadata()?.rdev())?)?
-    } else {
-        0
-    };
-    Ok((file, start_sector))
-}
-
-fn open_readonly(path: &Path, require_partition: bool) -> io::Result<(File, bool)> {
+fn open_readonly(path: &Path) -> io::Result<File> {
     let path = path.canonicalize()?;
     let named = path.symlink_metadata()?;
-    let block = named.file_type().is_block_device();
-    if require_partition && !block {
+    if !named.file_type().is_block_device() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "recovery inspection requires a GPT partition device",
         ));
     }
-    if !block && !named.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "preflight requires a regular image or block device",
-        ));
-    }
-    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
-    if block {
-        flags |= OFlags::EXCL;
-    }
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::EXCL;
     let file = File::from(open(&path, flags, Mode::empty()).map_err(|error| {
-        if block && error == rustix::io::Errno::BUSY {
+        if error == rustix::io::Errno::BUSY {
             io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "block device is in use; unmount it before running preflight",
@@ -55,7 +36,7 @@ fn open_readonly(path: &Path, require_partition: bool) -> io::Result<(File, bool
         ));
     }
 
-    Ok((file, block))
+    Ok(file)
 }
 
 pub(crate) struct Partition {
@@ -66,7 +47,7 @@ pub(crate) struct Partition {
 
 impl Partition {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let (mut file, _) = open_readonly(path, true)?;
+        let mut file = open_readonly(path)?;
         let sysfs = sysfs_path(file.metadata()?.rdev())?;
         if !sysfs.join("partition").try_exists()? {
             return Err(io::Error::new(

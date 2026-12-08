@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::filesystems::ext4::EXT4_FEATURE_INCOMPAT_64BIT;
-use crate::image::io::{copy_image, run_tool, LockedSource};
+use crate::image::io::run_tool;
 
 pub(crate) const NTFS_SECTOR: u64 = 512;
 
@@ -179,21 +179,6 @@ pub fn check_ntfs(path: &Path) -> io::Result<()> {
     run_tool(Command::new("ntfsfix").arg("-n").arg(path))
 }
 
-/// The driver's read-only mount skips hibernation and log checks. Its read-write
-/// probe may make changes, so run it only against an expendable copy.
-pub fn check_ntfs_shutdown(source: &LockedSource, staged_image: &Path) -> io::Result<()> {
-    let probe = tempfile::NamedTempFile::new_in(
-        staged_image
-            .parent()
-            .ok_or_else(|| io::Error::other("missing staging directory"))?,
-    )?;
-    copy_image(&source.path, probe.path(), false)?;
-    source.verify_unchanged()?;
-
-    probe_ntfs_shutdown(probe.path())
-}
-
-/// The supplied path must be an expendable copy or writable snapshot.
 pub(crate) fn probe_ntfs_shutdown(path: &Path) -> io::Result<()> {
     let status = Command::new("ntfs-3g.probe")
         .arg("--readwrite")

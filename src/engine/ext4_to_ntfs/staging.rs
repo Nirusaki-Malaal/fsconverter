@@ -4,43 +4,9 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use crate::adapters::{ext4, ntfs};
-use crate::engine::progress::{report, Stage};
-use crate::filesystems::ntfs::dos_attributes;
-use crate::filesystems::ntfs::mount::ReadOnlyMount;
-use crate::filesystems::ntfs::times as ntfs_times;
 use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
+use crate::filesystems::ntfs::{dos_attributes, mount::ReadOnlyMount, times as ntfs_times};
 use crate::image::inode_pairs::InodePairs;
-use crate::image::io::{absolute_filename, copy_image, LockedSource, StagedImage};
-
-use super::writer::ConversionReport;
-
-pub fn commit(
-    path: &Path,
-    timestamps: Option<&TimestampManifest>,
-    convert: impl FnOnce(&File, u64) -> io::Result<ConversionReport>,
-) -> io::Result<ConversionReport> {
-    report(Stage::Check);
-    let source = LockedSource::open(absolute_filename(path)?, true)?;
-    source.ensure_detached()?;
-    ext4::check(&source.path)?;
-    report(Stage::Prepare);
-    let image = StagedImage::new(source.path.clone(), ".ext4-to-ntfs-")?;
-    copy_image(&source.path, image.path(), true)?;
-    image.verify_named_file()?;
-    source.verify_unchanged()?;
-    report(Stage::Convert);
-    let converted = convert(image.file(), source.size())?;
-    report(Stage::Verify);
-    ntfs::check(image.path())?;
-    if !converted.verification.is_empty() {
-        let reader = ext4::open(&source.file, source.size())?;
-        verify_ntfs(&reader, image.path(), &converted.verification, timestamps)?;
-    }
-    report(Stage::Publish);
-    image.publish(&source, true)?;
-    Ok(converted)
-}
 
 pub(super) fn verify_ntfs(
     reader: &crate::ext4::Ext4Reader<'_>,
@@ -48,7 +14,7 @@ pub(super) fn verify_ntfs(
     directories: &HashMap<u32, Vec<(String, u32)>>,
     timestamps: Option<&TimestampManifest>,
 ) -> io::Result<()> {
-    let mut mount = ReadOnlyMount::open(image, None)?;
+    let mut mount = ReadOnlyMount::open(image)?;
     let mut pending = vec![(mount.path().to_path_buf(), 2)];
     let mut links = InodePairs::default();
     let mut buffers = Box::new([[0; 65536]; 2]);

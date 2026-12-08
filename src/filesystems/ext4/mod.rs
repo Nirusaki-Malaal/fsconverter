@@ -934,10 +934,6 @@ impl<'a> Ext4Reader<'a> {
         Ok(())
     }
 
-    pub fn verify_regular_file_size(&self, inode: u32, source_size: u64) -> io::Result<()> {
-        check_regular_file_size(&self.read_inode_raw(inode)?, source_size)
-    }
-
     pub fn verify_regular_file(
         &self,
         inode: u32,

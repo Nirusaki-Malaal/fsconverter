@@ -11,9 +11,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from partition_preview import partition
 from partition_recovery import PAYLOAD, edge_bytes, ext4_intact, trace_writes
-from stress import run
+from partition_fixture import partition, run
 
 PREFIX = 128 * 1024**2
 SECTORS = PREFIX // 512

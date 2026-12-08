@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::filesystems::ext4::{Ext4Reader, InodeTime};
-use crate::image::checks::{check_ext4, read_ext4_layout, Ext4Layout};
-use crate::image::io::{run_tool, LockedSource};
+use crate::image::checks::check_ext4;
+use crate::image::io::run_tool;
 
 pub fn check(path: &Path) -> io::Result<()> {
     check_ext4(path)
@@ -13,10 +13,6 @@ pub fn check(path: &Path) -> io::Result<()> {
 
 pub fn open(file: &File, bytes: u64) -> io::Result<Ext4Reader<'_>> {
     Ext4Reader::open(file, bytes)
-}
-
-pub fn layout(source: &LockedSource) -> io::Result<Ext4Layout> {
-    read_ext4_layout(&source.file)
 }
 
 pub(super) const MAX_NAME_BYTES: usize = 255;

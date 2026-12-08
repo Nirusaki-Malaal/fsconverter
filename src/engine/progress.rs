@@ -31,14 +31,3 @@ pub(crate) fn report(stage: Stage) {
         eprintln!("FSCONVERTER_STAGE {name}");
     }
 }
-
-pub(crate) fn without_reporting<T>(convert: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ENABLED.set(self.0);
-        }
-    }
-    let _restore = Restore(ENABLED.replace(false));
-    convert()
-}

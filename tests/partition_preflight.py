@@ -5,8 +5,7 @@ import argparse
 import tempfile
 from pathlib import Path
 
-from partition_preview import partition
-from stress import checksum, expect_error, run
+from partition_fixture import partition, checksum, expect_error, run
 
 MIB = 1024**2
 
@@ -27,6 +26,8 @@ def exercise(binary, root):
         before = checksum(image)
         report = run(*command, alias)
         assert f"{128 * MIB}..{256 * MIB - 16384} bytes".encode() in report
+        expect_error(binary, "convert", image, "ext4", "btrfs", "--commit",
+                     message=b"requires a GPT partition device")
         assert checksum(image) == before
 
         mounted = root / "mounted"
@@ -45,7 +46,7 @@ def exercise(binary, root):
         expect_error(*command, device, message=b"ext4 must be cleanly unmounted")
         assert checksum(image) == before
 
-        # 1 KiB ext4 takes the file-copy route in the image converter.
+        # Direct ext4-to-Btrfs conversion requires 4 KiB filesystem blocks.
         run("mkfs.ext4", "-q", "-b", "1024", device, str(128 * MIB // 1024))
         before = checksum(image)
         expect_error(*command, device, message=b"requires feature handling beyond native")
