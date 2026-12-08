@@ -26,7 +26,7 @@ def exercise(binary, root):
         alias.symlink_to(device)
         before = checksum(image)
         report = run(*command, alias)
-        assert f"{128 * MIB}..{256 * MIB - 12288} bytes".encode() in report
+        assert f"{128 * MIB}..{256 * MIB - 16384} bytes".encode() in report
         assert checksum(image) == before
 
         mounted = root / "mounted"

@@ -168,7 +168,7 @@ fn journal_phases_survive_reopening_a_gpt_partition() {
         assert!(status(&partition).contains("The merge must resume"));
         // Simulate a partially persisted completion record at the end of the partition.
         block
-            .write_all_at(b"FSCJNL01\x03", 16 * MIB - 4096)
+            .write_all_at(b"FSCJNL02\x03", 16 * MIB - JOURNAL_BYTES + 8192)
             .unwrap();
         block.sync_all().unwrap();
     }
@@ -492,7 +492,12 @@ fn killed_conversion_child() {
         std::fs::read_to_string(format!("/sys/class/block/loop{number}/loop/backing_file"))
             .unwrap();
     assert_eq!(Path::new(backing.trim_end()), disk);
-    ext4_to_ntfs::image::partition_conversion::ext4_to_btrfs(&partition).unwrap();
+    use ext4_to_ntfs::image::partition_conversion;
+    if std::env::var("FSCONVERTER_CRASH_PHASE").as_deref() == Ok("ntfs-trailer") {
+        partition_conversion::ext4_to_ntfs(&partition).unwrap();
+    } else {
+        partition_conversion::ext4_to_btrfs(&partition).unwrap();
+    }
 }
 
 #[test]
@@ -501,6 +506,7 @@ fn killed_conversion_recovers_after_kernel_claims_are_released() {
     check_process_interruption("staging");
     check_process_interruption("merge");
     check_process_interruption("mid-merge");
+    check_process_interruption("ntfs-trailer");
 }
 
 fn check_process_interruption(phase: &str) {
@@ -580,6 +586,23 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
     )
     .unwrap();
     std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ntfsfix = checked(Command::new("sh").args(["-c", "command -v ntfsfix"]));
+    let ntfsfix = String::from_utf8(ntfsfix).unwrap();
+    let ntfs_shim = tools.join("ntfsfix");
+    std::fs::write(
+        &ntfs_shim,
+        r#"#!/bin/sh
+case "$FSCONVERTER_CRASH_PHASE:$2" in
+    ntfs-trailer:/proc/*/fd/*)
+        kill -KILL "$PPID"
+        exit 97
+        ;;
+esac
+exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(ntfs_shim, std::fs::Permissions::from_mode(0o700)).unwrap();
     let dmsetup = checked(Command::new("sh").args(["-c", "command -v dmsetup"]));
     let dmsetup = String::from_utf8(dmsetup).unwrap();
     let path = std::env::join_paths(
@@ -596,6 +619,7 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
         ])
         .env("PATH", path)
         .env("FSCONVERTER_REAL_DMSETUP", dmsetup.trim())
+        .env("FSCONVERTER_REAL_NTFSFIX", ntfsfix.trim())
         .env("FSCONVERTER_CRASH_PHASE", phase)
         .env("FSCONVERTER_CRASH_PENDING", &pending_file)
         .env("FSCONVERTER_CRASH_FIXTURE", &partition)
@@ -643,7 +667,12 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    if phase == "mid-merge" {
+    if phase == "ntfs-trailer" {
+        // Model a torn write to the physical backup after the mapped volume
+        // was merged. It may be regenerated from the validated bounded copy.
+        block.write_all_at(&[0xa5; 256], 256 * MIB - 512).unwrap();
+        block.sync_all().unwrap();
+    } else if phase == "mid-merge" {
         let pending = std::fs::read_to_string(&pending_file).unwrap();
         let sectors: Vec<u64> = pending
             .split_whitespace()
@@ -681,15 +710,74 @@ exec "$FSCONVERTER_REAL_DMSETUP" "$@"
         partition_conversion::recover(&partition).unwrap(),
         RecoveryOutcome::NothingPending
     );
-    let restore = fixture.path().join("restore");
-    std::fs::create_dir(&restore).unwrap();
-    checked(
-        Command::new("btrfs")
-            .arg("restore")
-            .arg(&partition)
-            .arg(&restore),
+    if phase == "ntfs-trailer" {
+        Filesystem::Ntfs.check(&partition).unwrap();
+        assert_eq!(
+            checked(Command::new("ntfscat").arg(&partition).arg("/payload")),
+            payload
+        );
+    } else {
+        let restore = fixture.path().join("restore");
+        std::fs::create_dir(&restore).unwrap();
+        checked(
+            Command::new("btrfs")
+                .arg("restore")
+                .arg(&partition)
+                .arg(&restore),
+        );
+        assert_eq!(std::fs::read(restore.join("payload")).unwrap(), payload);
+    }
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
     );
-    assert_eq!(std::fs::read(restore.join("payload")).unwrap(), payload);
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and NTFS tools"]
+fn ext4_to_ntfs_partition_preserves_geometry_and_contents() {
+    use ext4_to_ntfs::image::partition_conversion;
+
+    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
+    let tree = fixture.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let payload = b"direct NTFS payload";
+    std::fs::write(tree.join("payload"), payload).unwrap();
+    std::fs::hard_link(tree.join("payload"), tree.join("link")).unwrap();
+    checked(
+        Command::new("mkfs.ext4")
+            .args(["-q", "-b", "4096", "-d"])
+            .arg(tree)
+            .arg(&partition)
+            .arg("32768"),
+    );
+
+    partition_conversion::ext4_to_ntfs(&partition).unwrap();
+    assert!(status(&partition).contains("Recorded conversion from ext4 to ntfs is complete"));
+    Filesystem::Ntfs.check(&partition).unwrap();
+    for name in ["/payload", "/link"] {
+        assert_eq!(
+            checked(Command::new("ntfscat").arg(&partition).arg(name)),
+            payload
+        );
+    }
+    let mut bpb = [0; 512];
+    open(&partition).read_exact_at(&mut bpb, 0).unwrap();
+    assert_eq!(&bpb[3..11], b"NTFS    ");
+    assert_eq!(u32::from_le_bytes(bpb[28..32].try_into().unwrap()), 2048);
+    let sectors = u64::from_le_bytes(bpb[40..48].try_into().unwrap());
+    assert!(sectors < (128 * MIB) / 512);
+    let mut backup = [0; 512];
+    open(&partition)
+        .read_exact_at(&mut backup, sectors * 512)
+        .unwrap();
+    assert_eq!(bpb, backup);
+    open(&partition)
+        .read_exact_at(&mut backup, 256 * MIB - 512)
+        .unwrap();
+    assert_eq!(bpb, backup);
+
     assert_eq!(
         checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
         table

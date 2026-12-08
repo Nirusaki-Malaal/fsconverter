@@ -176,7 +176,7 @@ mod tests {
         journal.begin(tx).unwrap();
         // Simulate a torn write in the middle of the three journal slots.
         let merge_slot = SIZE - super::super::partition_journal::JOURNAL_BYTES + 4096;
-        file.write_all_at(b"FSCJNL01\x02", merge_slot).unwrap();
+        file.write_all_at(b"FSCJNL02\x02", merge_slot).unwrap();
 
         let mut backend = Backend {
             journal: &journal,

@@ -12,13 +12,13 @@ use crate::adapters::Filesystem;
 
 const BLOCK: usize = 4096;
 pub(super) const CHUNK: u64 = BLOCK as u64;
-const MAGIC: &[u8; 8] = b"FSCJNL01";
+const MAGIC: &[u8; 8] = b"FSCJNL02";
 const STAGING: u8 = 1;
 const MERGING: u8 = 2;
 const COMPLETE: u8 = 3;
 
-/// Three reserved 4 KiB blocks at the absolute end of the partition.
-pub const JOURNAL_BYTES: u64 = 3 * BLOCK as u64;
+/// Three journal slots plus one isolated block for a destination trailer.
+pub const JOURNAL_BYTES: u64 = 4 * CHUNK;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {

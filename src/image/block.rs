@@ -96,6 +96,10 @@ impl Partition {
         Ok(Self { file, bytes, id })
     }
 
+    pub fn ntfs_start_sector(&self) -> io::Result<u64> {
+        partition_geometry(&sysfs_path(self.file.metadata()?.rdev())?)
+    }
+
     // Device mapper takes the exclusive kernel claim itself. Reopen the
     // pinned device without O_EXCL so that it can take over the claim.
     pub fn into_writable(mut self) -> io::Result<Self> {

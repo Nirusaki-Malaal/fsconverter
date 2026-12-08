@@ -34,20 +34,20 @@ pub fn commit(
     report(Stage::Verify);
     ntfs::check(image.path())?;
     if !converted.verification.is_empty() {
-        verify_ntfs(&source, image.path(), &converted.verification, timestamps)?;
+        let reader = ext4::open(&source.file, source.size())?;
+        verify_ntfs(&reader, image.path(), &converted.verification, timestamps)?;
     }
     report(Stage::Publish);
     image.publish(&source, true)?;
     Ok(converted)
 }
 
-fn verify_ntfs(
-    source: &LockedSource,
+pub(super) fn verify_ntfs(
+    reader: &crate::ext4::Ext4Reader<'_>,
     image: &Path,
     directories: &HashMap<u32, Vec<(String, u32)>>,
     timestamps: Option<&TimestampManifest>,
 ) -> io::Result<()> {
-    let reader = ext4::open(&source.file, source.size())?;
     let mut mount = ReadOnlyMount::open(image, None)?;
     let mut pending = vec![(mount.path().to_path_buf(), 2)];
     let mut links = InodePairs::default();

@@ -67,6 +67,58 @@ pub fn convert(
     Ok(())
 }
 
+/// Convert the bounded snapshot and compare its data with the read-only origin.
+pub(crate) fn stage_partition(source: &Path, snapshot: &Path, start_sector: u64) -> io::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::process::Command;
+
+    let mut original = File::open(source)?;
+    let mut staged = OpenOptions::new().read(true).write(true).open(snapshot)?;
+    let source_meta = original.metadata()?;
+    let staged_meta = staged.metadata()?;
+    if !source_meta.file_type().is_block_device()
+        || !staged_meta.file_type().is_block_device()
+        || source_meta.rdev() == staged_meta.rdev()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected distinct source and snapshot devices",
+        ));
+    }
+    let readonly = crate::image::io::capture(Command::new("blockdev").arg("--getro").arg(source))?;
+    if readonly.stdout != b"1\n" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a read-only source mapping",
+        ));
+    }
+    let size = original.seek(SeekFrom::End(0))?;
+    if staged.seek(SeekFrom::End(0))? != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source and snapshot sizes differ",
+        ));
+    }
+    let reader = ext4_adapter::open(&original, size)?;
+    let result = convert_image(
+        &staged,
+        size,
+        start_sector,
+        snapshot,
+        "",
+        Path::new(DEFAULT_TEMP_DIR),
+        ConversionMode::Commit {
+            allow_skipped: false,
+            allow_lossy_metadata: false,
+            verify_data: true,
+        },
+        None,
+    )?;
+    ntfs::check(snapshot)?;
+    staging::verify_ntfs(&reader, snapshot, &result.verification, None)
+}
+
 fn format_mib(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
