@@ -111,9 +111,15 @@ impl<'a> Journal<'a> {
         let merge = self.read(MERGING)?;
         let complete = self.read(COMPLETE)?;
         match (begin, merge, complete) {
-            (Slot::Empty, Slot::Empty, Slot::Empty) => Ok(Recovery::Empty),
+            (
+                Slot::Empty | Slot::Foreign,
+                Slot::Empty | Slot::Foreign,
+                Slot::Empty | Slot::Foreign,
+            ) => Ok(Recovery::Empty),
             (Slot::Valid(tx), Slot::Empty, Slot::Empty) => Ok(Recovery::Staging(tx)),
-            (Slot::Valid(tx), Slot::Valid(next), Slot::Empty | Slot::Damaged) if tx == next => {
+            (Slot::Valid(tx), Slot::Valid(next), Slot::Empty | Slot::Damaged | Slot::Foreign)
+                if tx == next =>
+            {
                 Ok(Recovery::ResumeMerge(tx))
             }
             (Slot::Valid(tx), Slot::Valid(next), Slot::Valid(last)) if tx == next && tx == last => {
@@ -122,11 +128,11 @@ impl<'a> Journal<'a> {
             // Keep the last verified completion while starting a new conversion.
             // An incomplete begin write or a discarded stage leaves the old
             // matching completion and merge records intact.
-            (Slot::Empty | Slot::Damaged, Slot::Valid(merge), Slot::Valid(last))
-                if merge == last =>
-            {
-                Ok(Recovery::Complete(last))
-            }
+            (
+                Slot::Empty | Slot::Damaged | Slot::Foreign,
+                Slot::Valid(merge),
+                Slot::Valid(last),
+            ) if merge == last => Ok(Recovery::Complete(last)),
             (Slot::Valid(tx), Slot::Valid(merge), Slot::Valid(last))
                 if merge == last && tx.follows(last) =>
             {
@@ -145,8 +151,18 @@ impl<'a> Journal<'a> {
 
     /// Persists start intent before the snapshot store is initialized.
     pub fn begin(&self, transaction: Transaction) -> io::Result<()> {
+        self.check_identity(transaction)?;
         match self.inspect()? {
-            Recovery::Empty => {}
+            Recovery::Empty => {
+                // A prior filesystem can leave unused bytes in the tail after
+                // shrinking. Prepare the unused slots before recording intent.
+                for phase in [STAGING, MERGING, COMPLETE] {
+                    if matches!(self.read(phase)?, Slot::Foreign) {
+                        self.file.write_all_at(&[0; BLOCK], self.offset(phase))?;
+                    }
+                }
+                self.file.sync_all()?;
+            }
             Recovery::Complete(old) if transaction.follows(old) => {}
             _ => {
                 return Err(invalid(
@@ -197,7 +213,15 @@ impl<'a> Journal<'a> {
             return Ok(Slot::Empty);
         }
         let Some(transaction) = decode(&bytes, phase) else {
-            return Ok(Slot::Damaged);
+            let header = &bytes[..MAGIC.len()];
+            let torn_marker = (1..MAGIC.len()).any(|length| {
+                header[..length] == MAGIC[..length]
+                    && header[length..].iter().all(|&byte| byte == 0)
+            });
+            if header.starts_with(b"FSCJNL") || torn_marker || bytes[16..32] == self.partition_id {
+                return Ok(Slot::Damaged);
+            }
+            return Ok(Slot::Foreign);
         };
         self.check_identity(transaction)?;
         Ok(Slot::Valid(transaction))
@@ -226,6 +250,7 @@ impl<'a> Journal<'a> {
 
 enum Slot {
     Empty,
+    Foreign,
     Valid(Transaction),
     Damaged,
 }
@@ -435,5 +460,21 @@ mod tests {
         assert_eq!(journal.inspect().unwrap(), Recovery::ResumeMerge(next));
         journal.record_complete(next).unwrap();
         assert_eq!(journal.inspect().unwrap(), Recovery::Complete(next));
+    }
+
+    #[test]
+    fn unused_tail_can_hold_leftover_data_after_a_filesystem_shrink() {
+        let (file, tx) = fixture();
+        let journal = reopen(&file, tx);
+        for phase in [STAGING, MERGING, COMPLETE] {
+            file.write_all_at(&[0xa5; BLOCK], journal.offset(phase))
+                .unwrap();
+        }
+        assert_eq!(journal.inspect().unwrap(), Recovery::Empty);
+        journal.begin(tx).unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::Staging(tx));
+        journal.record_merge(tx).unwrap();
+        journal.record_complete(tx).unwrap();
+        assert_eq!(journal.inspect().unwrap(), Recovery::Complete(tx));
     }
 }

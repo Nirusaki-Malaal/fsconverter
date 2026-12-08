@@ -913,6 +913,9 @@ fn ntfs_import_accepts_a_shrunk_volume_with_a_physical_alternate() {
     assert_eq!(alternate, primary);
     let mut target = open(&partition);
     assert_eq!(io::copy(&mut source, &mut target).unwrap(), 256 * MIB);
+    target
+        .write_all_at(&[0xa5; 3 * 4096], 256 * MIB - JOURNAL_BYTES)
+        .unwrap();
     target.sync_all().unwrap();
     drop(target);
 
