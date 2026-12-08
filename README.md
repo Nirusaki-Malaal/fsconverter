@@ -1,50 +1,144 @@
 # fsconverter
 
-Convert offline GPT data partitions on Linux between ext4, NTFS, and Btrfs in all six directions.
+Convert offline GPT data partitions on Linux between **ext4**, **NTFS**, and **Btrfs** in-place across all six directions using crash-safe Device Mapper snapshots and an on-partition recovery journal.
 
-## Partitions
+> [!IMPORTANT]
+> Conversions operate on **offline GPT data partitions** only. The partition must have enough unallocated space between the end of its filesystem and the end of the partition to hold the snapshot store and 16 KiB recovery journal. If the filesystem fills the partition, shrink the filesystem first while keeping the partition boundaries intact—free space inside the filesystem counts only after a shrink.
 
-Build with Rust and Cargo. Install e2fsprogs, ntfs-3g, btrfs-progs, rsync, device-mapper, and Linux mount tools.
+## Prerequisites
+
+- **Rust toolchain**: Rust `1.89` or newer with Cargo
+- **System tools**: `e2fsprogs`, `ntfs-3g`, `btrfs-progs`, `rsync`, `device-mapper` (`dmsetup`), and Linux block/mount utilities (`lsblk`, `blkid`, `blockdev`)
+- **Desktop app elevation**: `pkexec` and a running desktop polkit authentication agent
+
+Build the CLI binary:
 
 ```sh
 cargo build --release --locked
-sudo target/release/partition-converter preflight /dev/sdX1 ext4 btrfs
-sudo target/release/partition-converter convert /dev/sdX1 ext4 btrfs --commit
 ```
 
-The partition must be offline, with enough unallocated space between the end of its filesystem and the end of the partition. If the filesystem fills the partition, shrink the filesystem first while keeping the partition boundaries. Free space inside the filesystem counts only after a shrink. The converter stores its recovery journal and snapshot data in the reserved tail and preserves the GPT partition table. Preflight checks geometry. The amount of snapshot space needed depends on the conversion. If it runs out, the converter stops before the merge. This tool is for data partitions.
-
-NTFS imports require `--allow-lossy-metadata` for Windows ownership and ACLs. NTFS to Btrfs also assigns new creation and inode change times. The converter rejects NTFS alternate data streams, and blocks exports to NTFS that would rename files or omit symlinks.
-
-The GPT type stays as configured. Windows automatic drive-letter assignment may require a Microsoft Basic Data partition type.
-
-After an interruption, keep the partition offline and run status and recovery from Linux.
-
-```sh
-sudo target/release/partition-converter status /dev/sdX1
-sudo target/release/partition-converter recover /dev/sdX1
-```
-
-If an abruptly stopped converter still holds the device, reboot into Linux with the partition offline and run recovery there.
-
-## Code layout
-
-- `src/bin/` contains the commands and their argument parsing.
-- `src/adapters/` contains the compatibility rules for ext4, NTFS, and Btrfs.
-- `src/metadata.rs` defines the source facts used by compatibility rules.
-- `src/engine/` runs and verifies conversions.
-- `src/filesystems/` contains low-level filesystem readers and metadata helpers.
-- `src/image/` handles partition checks, snapshot merging, and recovery.
-- `tests/` contains the integration, stress, and Windows check scripts.
-
-## Desktop app
-
-Build and launch the Linux [GPUI](https://www.gpui.rs/) app with a current stable Rust toolchain.
+Launch the [GPUI](https://www.gpui.rs/) desktop app:
 
 ```sh
 cargo run --locked --manifest-path gui/Cargo.toml
 ```
 
-Select an offline GPT partition. Choose a target, run preflight, and review the conversion before confirming. The progress bar tracks stages. The activity panel shows tool output and error codes. Use **Recover** in the partition list to resume an interrupted merge or discard interrupted staging.
+You can also preselect an offline GPT partition on startup:
 
-The desktop app uses the same conversion engines as the command line. Partition conversion and recovery use `pkexec` and require a desktop polkit agent.
+```sh
+cargo run --locked --manifest-path gui/Cargo.toml -- --partition /dev/sdX1
+```
+
+## Desktop UI
+
+The desktop app shares the same conversion and recovery engines as `partition-converter`, elevating privileged `--worker` operations through `pkexec` while streaming stage progress (`FSCONVERTER_STAGE`) and diagnostics (`FSCONVERTER_ERROR`) to the activity panel.
+
+| Partition Discovery & Selection | Selected Partition & Target Options |
+| :---: | :---: |
+| ![fsconverter desktop UI showing GPT partition discovery](docs/gui-overview.png) | ![fsconverter desktop UI with an offline ext4 partition selected](docs/gui-selected.png) |
+
+1. **Select a source**: Pick an offline GPT partition from the **Source** list (mounted partitions cannot be selected; click **Refresh** to rescan via `lsblk`).
+2. **Choose a target**: Pick `ext4`, `NTFS`, or `Btrfs`. For NTFS sources, acknowledge the metadata replacement checkbox before running preflight.
+3. **Preflight & confirm**: Click **Run preflight** to validate alignment, filesystem bounds, and reserved tail space without modifying the source. Review the **Activity** log (use **Copy log** if needed), then click **Review conversion** → **Confirm conversion**.
+4. **Monitor stages**: The progress bar tracks `Checking source` → `Preparing partition snapshot` → `Converting filesystem` → `Verifying output` → `Merging into partition`.
+5. **Recover**: Click **Recover…** on any offline partition to resume an interrupted merge or discard interrupted staging.
+
+## CLI Usage
+
+Run privileged partition commands with `sudo target/release/partition-converter`:
+
+```sh
+# 1. Inspect an existing recovery journal in the reserved partition tail
+sudo target/release/partition-converter status /dev/sdX1
+
+# 2. Validate geometry, alignment, and snapshot bounds without writing
+sudo target/release/partition-converter preflight /dev/sdX1 ext4 btrfs
+
+# 3. Stage, verify, and merge the conversion in place
+sudo target/release/partition-converter convert /dev/sdX1 ext4 btrfs --commit
+
+# 4. Resume an interrupted merge or discard incomplete staging
+sudo target/release/partition-converter recover /dev/sdX1
+```
+
+### Conversion Routes & Metadata Rules
+
+All six directions between `ext4`, `ntfs`, and `btrfs` are supported:
+
+| Source | Destination | Required Flags / Constraints |
+| :--- | :--- | :--- |
+| `ext4` | `btrfs` | Native conversion; requires at least 112 MiB filesystem space and compatible ext4 features |
+| `ext4` | `ntfs` | Blocks exports that would rename files or omit symlinks / special files |
+| `btrfs` | `ext4` | Single-device Btrfs without subvolumes/snapshots or a pending tree log |
+| `btrfs` | `ntfs` | Single-device Btrfs; blocks exports that would rename files or omit symlinks / special files |
+| `ntfs` | `ext4` | Requires `--allow-lossy-metadata` (replaces Windows ownership and ACLs); rejects NTFS ADS |
+| `ntfs` | `btrfs` | Requires `--allow-lossy-metadata` (replaces Windows ownership, ACLs, creation and inode change times); rejects NTFS ADS |
+
+> [!NOTE]
+> The GPT partition type GUID is preserved as configured. Windows automatic drive-letter assignment may require a Microsoft Basic Data partition type.
+
+> [!WARNING]
+> After an interrupted conversion, keep the partition offline and run `status` and `recover` from Linux. If an abruptly terminated converter still holds Device Mapper claims, reboot into Linux with the partition offline before running recovery.
+
+## Architecture
+
+### System & Transaction Flow
+
+```mermaid
+flowchart TB
+    subgraph UI["User Interfaces"]
+        GUI["fsconverter-gui (GPUI) - gui/src/view, partitions.rs"]
+        CLI["partition-converter CLI - src/bin/partition-converter.rs"]
+    end
+
+    subgraph Privilege["Privileged Execution"]
+        Worker["gui/src/job.rs - pkexec --worker (check, convert, recover)"]
+    end
+
+    subgraph Core["Core Library (src/lib.rs)"]
+        Adapters["adapters/ and metadata.rs - ext4, ntfs, btrfs rules"]
+        Preflight["image/block.rs and partition_preflight.rs - O_EXCL, PARTUUID, bounds"]
+        Tx["image/partition_transaction.rs - Begin, Stage, Record Merge, Merge, Verify, Complete"]
+        Snapshot["image/partition_snapshot.rs - DM origin, store, snapshot, snapshot-merge"]
+        Journal["image/partition_journal.rs - 16 KiB tail journal (FSCJNL02)"]
+        Engines["engine/ and filesystems/ - btrfs, ext4_to_ntfs, ntfs_to_ext4, progress"]
+    end
+
+    GUI -->|"lsblk --json + pkexec"| Worker
+    Worker --> Preflight
+    Worker --> Tx
+    CLI --> Preflight
+    CLI --> Tx
+
+    Preflight --> Adapters
+    Tx --> Journal
+    Tx --> Snapshot
+    Snapshot -->|"stage(source-view, snapshot)"| Engines
+    Snapshot -->|"verify(origin)"| Adapters
+    Engines --> Adapters
+```
+
+### On-Partition Tail Layout
+
+The converter leaves the GPT table intact and divides the partition into three contiguous 4 KiB-aligned regions during conversion:
+
+```text
++----------------------------------+----------------------+-------------------------+
+| Source / Destination Filesystem  | Snapshot Store       | Tail Journal (16 KiB)   |
+| 0 .. filesystem_bytes            | filesystem_bytes ..  | 4 x 4 KiB slots         |
+| (DM origin mapping)              | (DM snapshot COW)    | STAGING/MERGING/COMPLETE|
++----------------------------------+----------------------+-------------------------+
+```
+
+- **Staging (`FSCJNL02` `STAGING`)**: Copy-on-write writes go exclusively to the snapshot store while the read-only source view remains untouched. If interrupted here, `recover` discards staging and the source filesystem stays intact.
+- **Publication (`FSCJNL02` `MERGING` → `COMPLETE`)**: Once the staged destination passes verification, the merge intent is flushed to the journal and `dm-snapshot-merge` commits blocks back into the origin range. If interrupted during merge, `recover` resumes forward until verification passes.
+
+### Code Layout
+
+- `src/bin/`: CLI entry point (`partition-converter`) and command/flag parsing.
+- `src/adapters/` & `src/metadata.rs`: Filesystem detection, label/timestamp/filename policies, and compatibility checks for ext4, NTFS, and Btrfs.
+- `src/engine/`: Conversion and verification pipelines (`btrfs`, `ext4_to_ntfs`, `ntfs_to_ext4`, and `progress` reporting).
+- `src/filesystems/`: Low-level filesystem readers, DOS attributes/timestamps, mount wrappers, and metadata helpers.
+- `src/image/`: Exclusive block device locking (`block.rs`), read-only preflight (`partition_preflight.rs`), Device Mapper snapshot transport (`partition_snapshot.rs`), tail journal (`partition_journal.rs`), and transaction state machine (`partition_transaction.rs`).
+- `gui/src/`: GPUI desktop frontend, `lsblk` partition discovery, and `pkexec` worker IPC.
+- `tests/`: Integration, fault-injection, snapshot, stress, and Windows verification scripts.
