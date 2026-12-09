@@ -1,9 +1,9 @@
 # fsconverter
 
-Convert offline GPT data partitions between **ext4**, **NTFS**, and **Btrfs** while keeping file data in its original disk blocks. All six routes check for incompatible layouts before publishing. Device Mapper snapshots and an on-partition journal protect the metadata update.
+Convert offline Linux GPT data partitions between **ext4**, **NTFS**, and **Btrfs**. All six directions reuse the original file-data blocks on supported layouts. The converter builds new filesystem metadata, verifies the staged result, and refuses conversions that would require moving file data.
 
 > [!IMPORTANT]
-> Conversions operate on **offline GPT data partitions** only. The partition must have enough unallocated space between the end of its filesystem and the end of the partition to hold the snapshot store and 16 KiB recovery journal. If the filesystem fills the partition, shrink the filesystem first while keeping the partition boundaries intact—free space inside the filesystem counts only after a shrink.
+> The current converter needs reserved space between the filesystem and the end of the same partition. This space holds the changed metadata blocks, the snapshot index, and a 16 KiB recovery journal. Free space inside the filesystem cannot be used by the current recovery path. Recovery using free blocks inside the filesystem is under development.
 
 ## Prerequisites
 
@@ -39,7 +39,7 @@ The desktop app shares the same conversion and recovery engines as `partition-co
 
 1. **Select a source**: Pick an offline GPT partition from the **Source** list (mounted partitions cannot be selected; click **Refresh** to rescan via `lsblk`).
 2. **Choose a target**: Select a different filesystem from the source. For an NTFS source, review the permission mapping and metadata options.
-3. **Preflight & confirm**: Click **Run preflight** to validate alignment, filesystem bounds, and reserved tail space without modifying the source. Review the **Activity** log (use **Copy log** if needed), then click **Review conversion** → **Confirm conversion**.
+3. **Preflight & confirm**: Click **Run preflight** to check geometry and reserved tail space without modifying the source. Review the **Activity** log, then click **Review conversion** → **Confirm conversion**. The conversion itself checks the final layout and available snapshot space before merging.
 4. **Monitor stages**: The progress bar tracks `Checking source` → `Preparing partition snapshot` → `Converting filesystem` → `Verifying output` → `Merging into partition`.
 5. **Recover**: Click **Recover…** on any offline partition to resume an interrupted merge or discard interrupted staging.
 
@@ -61,6 +61,13 @@ sudo target/release/partition-converter convert /dev/sdX1 ext4 ntfs --commit
 sudo target/release/partition-converter recover /dev/sdX1
 ```
 
+For NTFS → ext4 with an explicit NTFS-3G SID map, use the same flags for preflight and conversion:
+
+```sh
+sudo target/release/partition-converter preflight /dev/sdX1 ntfs ext4 --allow-lossy-metadata --ntfs-user-map ./UserMapping
+sudo target/release/partition-converter convert /dev/sdX1 ntfs ext4 --commit --allow-lossy-metadata --ntfs-user-map ./UserMapping
+```
+
 ### Data-loss disclaimer
 
 I take no responsibility for data loss, corruption, or recovery costs.
@@ -71,7 +78,7 @@ I take no responsibility for data loss, corruption, or recovery costs.
 - NTFS imports require `--allow-lossy-metadata`. An explicit `--ntfs-user-map` can project supported Windows permissions into Linux ACLs while preserving the original security descriptors. Resident file data and alternate streams that would have to move are refused.
 - Btrfs destinations disable small-file inlining and refuse files in Btrfs's reserved disk areas. Btrfs exports refuse encoded, inline, or shared extents that the destination cannot reference directly.
 
-Before any route authorizes a merge, fsconverter audits the persisted recovery snapshot for writes to file-data blocks. Recovery still needs space for metadata changes and the journal at the partition tail.
+Before any route authorizes a merge, fsconverter audits the persisted snapshot for writes to file-data blocks. Required recovery space varies with the volume and its metadata. The activity log reports the verified size of the staged changes before merge.
 
 > [!NOTE]
 > The GPT partition type GUID is preserved as configured. Windows automatic drive-letter assignment may require a Microsoft Basic Data partition type.
@@ -99,6 +106,7 @@ flowchart TB
         Preflight["image/block.rs and partition_preflight.rs - O_EXCL, PARTUUID, bounds"]
         Tx["image/partition_transaction.rs - Begin, Stage, Record Merge, Merge, Verify, Complete"]
         Snapshot["image/partition_snapshot.rs - DM origin, store, snapshot, snapshot-merge"]
+        Audit["image/snapshot_changes.rs - audit staged writes against file extents"]
         Journal["image/partition_journal.rs - 16 KiB tail journal (FSCJNL02)"]
         Engines["engine/ and filesystems/ - btrfs, ext4_to_ntfs, ntfs_to_ext4, progress"]
     end
@@ -113,6 +121,7 @@ flowchart TB
     Tx --> Journal
     Tx --> Snapshot
     Snapshot -->|"stage(source-view, snapshot)"| Engines
+    Snapshot -->|"before merge"| Audit
     Snapshot -->|"verify(origin)"| Adapters
     Engines --> Adapters
 ```
@@ -125,7 +134,7 @@ The converter leaves the GPT table intact and divides the partition into three c
 +----------------------------------+----------------------+-------------------------+
 | Source / Destination Filesystem  | Snapshot Store       | Tail Journal (16 KiB)   |
 | 0 .. filesystem_bytes            | filesystem_bytes ..  | 4 x 4 KiB slots         |
-| (DM origin mapping)              | (DM snapshot COW)    | STAGING/MERGING/COMPLETE|
+| (DM origin mapping)              | Metadata changes     | STAGING/MERGING/COMPLETE|
 +----------------------------------+----------------------+-------------------------+
 ```
 
