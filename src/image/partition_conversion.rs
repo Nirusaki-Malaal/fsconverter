@@ -7,13 +7,13 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::adapters::{Filesystem, Route};
+use crate::engine::ext4_to_ntfs as ntfs_engine;
 use crate::engine::progress::{report, Stage};
-use crate::engine::{btrfs, ext4_to_ntfs as ntfs_engine, ntfs_to_ext4 as ext4_engine};
 
 use super::block::Partition;
 use super::checks::{is_ntfs_boot_record, NTFS_SECTOR};
 use super::partition_journal::{Journal, Recovery, Transaction};
-use super::partition_preflight::check_partition;
+use super::partition_preflight::{check_partition, protected_ext4_payload};
 use super::partition_snapshot::DeviceSnapshot;
 use super::partition_transaction::{self, RecoveryOutcome};
 
@@ -65,13 +65,51 @@ pub fn convert(
     allow_metadata_loss: bool,
     expected_uuid: Option<&str>,
 ) -> io::Result<()> {
-    let route = Route::between(source, destination)?;
-    validate_consent(route, allow_metadata_loss)?;
+    convert_with_ntfs_mapping(
+        path,
+        source,
+        destination,
+        allow_metadata_loss,
+        expected_uuid,
+        None,
+    )
+}
+
+/// Project mapped Windows permissions to POSIX ACLs and archive the original descriptors.
+pub fn convert_with_ntfs_mapping(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    allow_metadata_loss: bool,
+    expected_uuid: Option<&str>,
+    mapping_path: Option<&Path>,
+) -> io::Result<()> {
+    let mapping = check_conversion_options(source, destination, allow_metadata_loss, mapping_path)?;
     report(Stage::Check);
     let partition = Partition::open(path)?;
     partition.verify_uuid(expected_uuid)?;
+    convert_open_partition(
+        partition,
+        source,
+        destination,
+        allow_metadata_loss,
+        mapping.as_ref(),
+    )
+}
+
+pub(super) fn convert_open_partition(
+    partition: Partition,
+    source: Filesystem,
+    destination: Filesystem,
+    allow_metadata_loss: bool,
+    mapping: Option<&crate::adapters::ntfs::permissions::Mapping>,
+) -> io::Result<()> {
+    let route = Route::between(source, destination)?;
     let inspect = |partition: &Partition| check_partition(partition, source, destination);
     let layout = inspect(&partition)?;
+    if source == Filesystem::Ext4 {
+        protected_ext4_payload(&partition.file, layout, route, allow_metadata_loss)?;
+    }
     let start_sector = if destination == Filesystem::Ntfs {
         partition.ntfs_start_sector()?
     } else {
@@ -92,13 +130,33 @@ pub fn convert(
     let mut backend = DeviceSnapshot::claim(
         &partition.file,
         tx,
-        |view: &Path, snapshot: &Path| match route {
-            Route::Ext4ToBtrfs => btrfs::stage_ext4_partition(view, snapshot),
-            Route::Ext4ToNtfs => ntfs_engine::stage_partition(view, snapshot, start_sector),
-            Route::BtrfsToExt4 => btrfs::stage_btrfs_to_ext4(view, snapshot),
-            Route::BtrfsToNtfs => btrfs::stage_btrfs_to_ntfs(view, snapshot, start_sector),
-            Route::NtfsToExt4 => ext4_engine::stage_partition(view, snapshot),
-            Route::NtfsToBtrfs => btrfs::stage_ntfs_to_btrfs(view, snapshot),
+        |view: &Path, snapshot: &Path| {
+            if route == Route::NtfsToExt4 {
+                return crate::engine::ntfs_to_ext4::stage(view, snapshot, mapping, true)
+                    .map(|blocks| blocks.payload);
+            }
+            if route == Route::NtfsToBtrfs {
+                return crate::engine::btrfs::stage_from_ntfs(view, snapshot, mapping);
+            }
+            if route == Route::BtrfsToExt4 {
+                return crate::engine::btrfs::stage_to_ext4(view, snapshot);
+            }
+            if route == Route::BtrfsToNtfs {
+                return crate::engine::btrfs::stage_to_ntfs(
+                    view,
+                    snapshot,
+                    start_sector,
+                    allow_metadata_loss,
+                );
+            }
+            let payload =
+                protected_ext4_payload(&File::open(view)?, layout, route, allow_metadata_loss)?;
+            if route == Route::Ext4ToBtrfs {
+                crate::engine::btrfs::stage_ext4_partition(view, snapshot)?;
+            } else {
+                ntfs_engine::stage_partition(view, snapshot, start_sector, allow_metadata_loss)?;
+            }
+            Ok(payload)
         },
         |path: &Path| verify_destination(&partition, tx, path),
     )?;
@@ -111,12 +169,52 @@ pub fn convert(
             "source filesystem size changed after preflight",
         ));
     }
-    if source == Filesystem::Btrfs {
-        backend.check_origin()?;
-    }
     let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
     partition_transaction::convert(&journal, &mut backend, tx)?;
     backend.close()
+}
+
+/// Validate the mapping syntax and consent without touching a partition.
+pub fn check_ntfs_mapping(
+    source: Filesystem,
+    destination: Filesystem,
+    allow_loss: bool,
+    mapping: &Path,
+) -> io::Result<()> {
+    check_conversion_options(source, destination, allow_loss, Some(mapping)).map(|_| ())
+}
+
+fn check_conversion_options(
+    source: Filesystem,
+    destination: Filesystem,
+    allow_loss: bool,
+    path: Option<&Path>,
+) -> io::Result<Option<crate::adapters::ntfs::permissions::Mapping>> {
+    let route = Route::between(source, destination)?;
+    validate_permissions_options(route, allow_loss, path)?;
+    path.map(crate::adapters::ntfs::permissions::Mapping::open)
+        .transpose()
+}
+
+fn validate_permissions_options(
+    route: Route,
+    allow_metadata_loss: bool,
+    mapping: Option<&Path>,
+) -> io::Result<()> {
+    if mapping.is_none() {
+        return validate_consent(route, allow_metadata_loss);
+    }
+    if !matches!(route, Route::NtfsToExt4 | Route::NtfsToBtrfs) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--ntfs-user-map requires an NTFS source",
+        ));
+    }
+    if !allow_metadata_loss {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "POSIX ACL projection can change Windows access semantics. Pass --allow-lossy-metadata to accept the projection"));
+    }
+    Ok(())
 }
 
 pub fn validate_consent(route: Route, allow_metadata_loss: bool) -> io::Result<()> {

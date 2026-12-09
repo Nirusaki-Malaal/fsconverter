@@ -32,7 +32,7 @@ pub const FILE_ATTR_DIRECTORY: u32 = 0x0000_0010;
 pub const FILE_ATTR_ARCHIVE: u32 = 0x0000_0020;
 pub const FILE_ATTR_SPARSE_FILE: u32 = 0x0000_0200;
 pub const FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT: u32 = 0x1000_0000;
-const FILE_NAME_WIN32: u8 = 1;
+const FILE_NAME_POSIX: u8 = 0;
 
 pub const MFT_REC_IN_USE: u16 = 0x0001;
 pub const MFT_REC_IS_DIRECTORY: u16 = 0x0002;
@@ -429,8 +429,9 @@ pub fn build_file_name_value(
     put_u32(&mut v, 0x38, file_attrs);
     put_u32(&mut v, 0x3C, 0);
     v[0x40] = name_utf16.len() as u8;
-    // POSIX represents a single name without a separate DOS alias.
-    v[0x41] = FILE_NAME_WIN32;
+    // Use the namespace for a name without a DOS alias. Windows reports
+    // unpaired Win32 names as inconsistencies in both the MFT and directory index.
+    v[0x41] = FILE_NAME_POSIX;
     v[0x42..].copy_from_slice(&nb);
     v
 }
@@ -753,4 +754,17 @@ pub fn rewrite_attr_mapping_pairs(attr: &[u8], new_mp: &[u8]) -> Vec<u8> {
     out[mp_ofs..mp_ofs + new_mp.len()].copy_from_slice(new_mp);
     put_u32(&mut out, 4, new_len as u32);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_filename_has_no_dos_pair() {
+        let name = str_to_utf16("payload-link.txt");
+        let value = build_file_name_value(5, 0, 0, 0, 0, 0, 0, FILE_ATTR_ARCHIVE, &name);
+        assert_eq!(value[0x41], 0);
+        assert_eq!(extract_fn_utf16(&value), name);
+    }
 }

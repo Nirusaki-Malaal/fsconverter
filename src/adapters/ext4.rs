@@ -1,11 +1,9 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::process::Command;
 
 use crate::filesystems::ext4::{Ext4Reader, InodeTime};
 use crate::image::checks::check_ext4;
-use crate::image::io::run_tool;
 
 pub fn check(path: &Path) -> io::Result<()> {
     check_ext4(path)
@@ -32,36 +30,6 @@ pub(super) fn check_import_entry(path: &Path, kind: std::fs::FileType) -> io::Re
         ));
     }
     Ok(())
-}
-
-/// Select how the ext4 tree will be populated and where large xattrs will live.
-pub enum Population<'a> {
-    FromTree(&'a Path),
-    MountedCopy,
-}
-
-pub fn format(
-    image: &Path,
-    label: &str,
-    inodes: u64,
-    population: Population<'_>,
-) -> io::Result<()> {
-    let mut mkfs = Command::new("mkfs.ext4");
-    mkfs.args(["-q", "-b", "4096", "-I", "256", "-m", "0"]);
-    match population {
-        Population::FromTree(tree) => {
-            mkfs.args(["-E", "nodiscard,no_copy_xattrs", "-d"])
-                .arg(tree);
-        }
-        Population::MountedCopy => {
-            mkfs.args(["-O", "ea_inode", "-E", "nodiscard"]);
-        }
-    }
-    mkfs.arg("-N").arg(inodes.to_string());
-    if !label.is_empty() {
-        mkfs.arg("-L").arg(label);
-    }
-    run_tool(mkfs.arg(image))
 }
 
 /// Read each ext4 inode once and report POSIX metadata independent of the destination.
@@ -94,3 +62,4 @@ pub(crate) fn posix_entries(
         })
     }))
 }
+pub(crate) mod extent_writer;

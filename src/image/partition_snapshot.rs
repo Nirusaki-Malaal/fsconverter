@@ -12,6 +12,7 @@ use rustix::fs::{major, makedev, minor, mknodat, FileType, Mode, CWD};
 
 use crate::engine::progress::{report, Stage as ProgressStage};
 
+use super::bitmap::BitSet;
 use super::block::{require_snapshot_alignment, sysfs_path};
 use super::io::capture;
 use super::partition_journal::{Transaction, CHUNK};
@@ -33,7 +34,7 @@ pub struct DeviceSnapshot<Stage, Verify> {
 
 impl<Stage, Verify> DeviceSnapshot<Stage, Verify>
 where
-    Stage: FnMut(&Path, &Path) -> io::Result<()>,
+    Stage: FnMut(&Path, &Path) -> io::Result<BitSet>,
     Verify: FnMut(&Path) -> io::Result<()>,
 {
     /// The supplied file must be the validated, offline block partition.
@@ -93,11 +94,6 @@ where
         })
     }
 
-    /// Check the bounded origin before the transaction writes its first record.
-    pub(super) fn check_origin(&self) -> io::Result<()> {
-        self.transaction.source.check(self.origin.path())
-    }
-
     /// Release the kernel claims. A cleanup error is reported to the caller.
     pub fn close(mut self) -> io::Result<()> {
         self.store.close()?;
@@ -132,7 +128,7 @@ where
 
 impl<Stage, Verify> SnapshotBackend for DeviceSnapshot<Stage, Verify>
 where
-    Stage: FnMut(&Path, &Path) -> io::Result<()>,
+    Stage: FnMut(&Path, &Path) -> io::Result<BitSet>,
     Verify: FnMut(&Path) -> io::Result<()>,
 {
     fn stage_verified(&mut self, transaction: Transaction) -> io::Result<()> {
@@ -147,14 +143,43 @@ where
             &format!("0 {sectors} linear {origin} 0"),
         )?;
         let mut snapshot = self.map_snapshot("snapshot")?;
-        (self.stage)(view.path(), snapshot.path())?;
+        let protected_payload = (self.stage)(view.path(), snapshot.path())?;
         report(ProgressStage::Verify);
         File::open(snapshot.path())?.sync_all()?;
         // Query the kernel after writing and flushing. An overflowed store is invalid.
-        snapshot_usage(&snapshot.status()?, "snapshot")?;
+        let change_sectors = snapshot_usage(&snapshot.status()?, "snapshot")?;
         snapshot.close()?;
         view.close()?;
-        File::open(self.store.path())?.sync_all()
+        let store = File::open(self.store.path())?;
+        store.sync_all()?;
+        let layout = transaction.layout.snapshot_range();
+        if protected_payload.len() != layout.start / CHUNK {
+            return Err(invalid(
+                "file data map does not cover the bounded partition",
+            ));
+        }
+        let sectors_per_chunk = CHUNK / SECTOR;
+        if change_sectors % sectors_per_chunk != 0 {
+            return Err(invalid(
+                "snapshot usage is not aligned with its change table",
+            ));
+        }
+        capture(
+            Command::new("blockdev")
+                .args(["--flushbufs", "/proc/self/fd/0"])
+                .stdin(Stdio::from(store.try_clone()?)),
+        )?;
+        super::snapshot_changes::verify(
+            &store,
+            (layout.end - layout.start) / CHUNK,
+            &protected_payload,
+            change_sectors / sectors_per_chunk,
+        )?;
+        println!(
+            "Recovery store verified: {} bytes of changed metadata blocks, plus the snapshot index and journal.",
+            change_sectors * SECTOR
+        );
+        Ok(())
     }
 
     fn merge(&mut self, transaction: Transaction) -> io::Result<()> {

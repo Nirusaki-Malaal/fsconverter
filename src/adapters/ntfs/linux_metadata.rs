@@ -91,7 +91,7 @@ fn record_dos_attributes(
     Ok(Some((flags, mode)))
 }
 
-pub fn copy_and_verify(root: &Path, mut image: &File, image_path: &Path) -> io::Result<()> {
+pub fn restore_and_verify(root: &Path, mut image: &File, image_path: &Path) -> io::Result<()> {
     let reader = Ext4Reader::open(image, image.seek(SeekFrom::End(0))?)?;
     let mut script = inode_edit_script(image_path)?;
     let mut commands = BufWriter::new(script.as_file_mut());

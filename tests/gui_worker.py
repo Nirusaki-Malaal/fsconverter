@@ -21,12 +21,12 @@ def check_partitions(root, binary):
     root.mkdir()
     tree = root / "tree"
     tree.mkdir()
-    payload = b"desktop partition fixture"
+    payload = b"desktop partition fixture" * 512
     (tree / "payload").write_bytes(payload)
     sources = {kind: root / f"source.{kind}.img" for kind in ("ext4", "ntfs", "btrfs")}
-    make_ext4(sources["ext4"], tree, 128)
-    make_ntfs(sources["ntfs"], root / "ntfs-prepare", {"payload": payload})
-    sparse_image(sources["btrfs"], 128)
+    make_ext4(sources["ext4"], tree, 256, minimum_inodes=32768)
+    make_ntfs(sources["ntfs"], root / "ntfs-prepare", {"payload": payload}, mib=256)
+    sparse_image(sources["btrfs"], 256)
     run("mkfs.btrfs", "-q", "-K", "--mixed", "-r", tree, sources["btrfs"])
 
     image = sources["ext4"]
@@ -41,7 +41,7 @@ def check_partitions(root, binary):
         for target in (kind for kind in sources if kind != origin):
             fixture = root / f"{origin}-{target}"
             fixture.mkdir()
-            with partition(fixture, sector_size=512, partition_mib=256) as (disk, device):
+            with partition(fixture, sector_size=512, partition_mib=640) as (disk, device):
                 run("udevadm", "wait", "--timeout=15", device)
                 run("dd", f"if={source}", f"of={device}", "bs=1M", "conv=fsync", "status=none")
                 before = checksum(disk)

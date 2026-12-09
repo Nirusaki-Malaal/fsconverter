@@ -21,7 +21,12 @@ use crate::filesystems::ntfs::timestamp_manifest::TimestampManifest;
 use self::writer::ConversionReport;
 
 /// Convert the bounded snapshot and compare its data with the read-only origin.
-pub(crate) fn stage_partition(source: &Path, snapshot: &Path, start_sector: u64) -> io::Result<()> {
+pub(crate) fn stage_partition(
+    source: &Path,
+    snapshot: &Path,
+    start_sector: u64,
+    allow_permissions_loss: bool,
+) -> io::Result<()> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::process::Command;
@@ -54,9 +59,40 @@ pub(crate) fn stage_partition(source: &Path, snapshot: &Path, start_sector: u64)
         ));
     }
     let reader = ext4_adapter::open(&original, size)?;
-    let result = convert_partition_snapshot(&staged, size, start_sector, snapshot, "", None)?;
+    let result = convert_partition_snapshot(
+        &staged,
+        size,
+        start_sector,
+        snapshot,
+        "",
+        None,
+        allow_permissions_loss,
+    )?;
     ntfs::check(snapshot)?;
     staging::verify_ntfs(&reader, snapshot, &result.verification, None)
+}
+
+/// Replace an ext4 metadata layout that is already bound to payload blocks.
+/// The caller verifies the resulting tree against the original source.
+pub(crate) fn stage_bound_ext4(
+    snapshot: &Path,
+    start_sector: u64,
+    label: &str,
+    allow_permissions_loss: bool,
+) -> io::Result<()> {
+    ext4_adapter::check(snapshot)?;
+    let mut file = File::options().read(true).write(true).open(snapshot)?;
+    let size = file.seek(SeekFrom::End(0))?;
+    convert_partition_snapshot(
+        &file,
+        size,
+        start_sector,
+        snapshot,
+        label,
+        None,
+        allow_permissions_loss,
+    )?;
+    ntfs::check(snapshot)
 }
 
 fn convert_partition_snapshot(
@@ -66,9 +102,18 @@ fn convert_partition_snapshot(
     snapshot: &Path,
     label: &str,
     timestamps: Option<&TimestampManifest>,
+    allow_permissions_loss: bool,
 ) -> io::Result<ConversionReport> {
     let started = Instant::now();
-    let result = write_snapshot(staged, size, start_sector, snapshot, label, timestamps)?;
+    let result = write_snapshot(
+        staged,
+        size,
+        start_sector,
+        snapshot,
+        label,
+        timestamps,
+        allow_permissions_loss,
+    )?;
     if result.rename_count != 0 {
         let example = result
             .renames
@@ -88,27 +133,6 @@ fn convert_partition_snapshot(
     Ok(result)
 }
 
-/// Convert the intermediate ext4 tree that was built inside the snapshot.
-pub(crate) fn stage_btrfs_export(
-    snapshot: &Path,
-    size: u64,
-    start_sector: u64,
-    label: &str,
-    timestamps: &TimestampManifest,
-) -> io::Result<()> {
-    ext4_adapter::check(snapshot)?;
-    let staged = File::options().read(true).write(true).open(snapshot)?;
-    convert_partition_snapshot(
-        &staged,
-        size,
-        start_sector,
-        snapshot,
-        label,
-        Some(timestamps),
-    )?;
-    ntfs::check(snapshot)
-}
-
 fn format_mib(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
@@ -124,6 +148,7 @@ fn write_snapshot(
     target_path: &Path,
     label: &str,
     timestamps: Option<&TimestampManifest>,
+    allow_permissions_loss: bool,
 ) -> io::Result<ConversionReport> {
     if dev_bytes < 4 * 1024 * 1024 {
         return Err(io::Error::new(
@@ -194,23 +219,7 @@ fn write_snapshot(
         }
     }
 
-    let mut plan = ntfs::ExportPlan::default();
-    plan.omitted = OmittedEntries {
-        symlinks: scan
-            .nodes
-            .values()
-            .filter(|node| matches!(node.kind, FsNodeKind::Symlink))
-            .count(),
-        special: scan.skipped_special,
-    };
-    plan.check_omissions(io::ErrorKind::Unsupported)?;
-    plan.volume_features = ext4_quota_features(scan.superblock.feature_ro_compat);
-    plan.preallocated_files = scan.preallocated_files;
-    plan.verity_files = scan.verity_files;
-    for entry in ext4_adapter::posix_entries(&scan)? {
-        plan.record_posix(entry);
-    }
-    plan.check_metadata(io::ErrorKind::Unsupported)?;
+    check_export_metadata(&scan, allow_permissions_loss)?;
     let label = ntfs::export_label(label, &scan.superblock.volume_label).to_owned();
     Filesystem::Ntfs.validate_label(&label)?;
 
@@ -236,6 +245,75 @@ fn write_snapshot(
     )
 }
 
+pub(crate) fn check_export_metadata(
+    scan: &crate::filesystems::ext4::Ext4ScanResult,
+    allow_permissions_loss: bool,
+) -> io::Result<()> {
+    for (&inode, node) in &scan.nodes {
+        if matches!(
+            node.kind,
+            FsNodeKind::File {
+                size: 1..,
+                inline_data: Some(_),
+                ..
+            }
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("ext4 inode {inode} stores file data inline and would require copying"),
+            ));
+        }
+    }
+    check_payload_locations(
+        scan,
+        scan.dev_bytes / crate::filesystems::ext4::BLOCK_SIZE - 1,
+    )?;
+    let mut plan = ntfs::ExportPlan::default();
+    plan.omitted = OmittedEntries {
+        symlinks: scan
+            .nodes
+            .values()
+            .filter(|node| matches!(node.kind, FsNodeKind::Symlink))
+            .count(),
+        special: scan.skipped_special,
+    };
+    plan.check_omissions(io::ErrorKind::Unsupported)?;
+    plan.volume_features = ext4_quota_features(scan.superblock.feature_ro_compat);
+    plan.preallocated_files = scan.preallocated_files;
+    plan.verity_files = scan.verity_files;
+    for entry in ext4_adapter::posix_entries(scan)? {
+        plan.record_posix(entry);
+    }
+    plan.check_metadata(allow_permissions_loss, io::ErrorKind::Unsupported)?;
+    Ok(())
+}
+
+fn check_payload_locations(
+    scan: &crate::filesystems::ext4::Ext4ScanResult,
+    volume_clusters: u64,
+) -> io::Result<()> {
+    for (&inode, node) in &scan.nodes {
+        let FsNodeKind::File { extents, .. } = &node.kind else {
+            continue;
+        };
+        for run in extents {
+            if let Some(cluster) = run.lcn {
+                if cluster < 2
+                    || cluster
+                        .checked_add(run.len)
+                        .is_none_or(|end| end > volume_clusters)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("ext4 inode {inode} occupies an NTFS boot area and would require moving file data"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn print_report(report: &ConversionReport, started: Instant) {
     let elapsed = started.elapsed();
     println!("[3/3] Done in {:.2}s!", elapsed.as_secs_f64());
@@ -254,7 +332,6 @@ fn print_report(report: &ConversionReport, started: Instant) {
         "  Special files skipped:   {}",
         report.special_files_skipped
     );
-    println!("  Colliding clusters moved:{}", report.evacuated_clusters);
     println!("  Total MFT records:       {}", report.total_mft_records);
     println!(
         "  User data on NTFS:       {}",

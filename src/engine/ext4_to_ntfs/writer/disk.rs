@@ -2,9 +2,9 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
-use crate::image::bitmap::BitSet;
-use crate::filesystems::ext4::{Ext4ScanResult, ExtentRun, FsNodeKind, BLOCK_SIZE};
 use super::super::format::CLUSTER_SIZE;
+use crate::filesystems::ext4::{ExtentRun, BLOCK_SIZE};
+use crate::image::bitmap::BitSet;
 
 pub(super) fn write_all_at(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
     let mut done = 0usize;
@@ -162,6 +162,21 @@ impl<'a> SafeDiskWriter<'a> {
         Ok(runs)
     }
 
+    pub(super) fn alloc_filled(&mut self, clusters: u64, value: u8) -> io::Result<Vec<ExtentRun>> {
+        let runs = self.alloc_runs(clusters, true)?;
+        let block = [value; CLUSTER_SIZE];
+        for run in &runs {
+            let start = run.lcn.expect("allocated runs have physical clusters");
+            if !self.dry_run {
+                for cluster in start..start + run.len {
+                    write_all_at(self.file, cluster * BLOCK_SIZE, &block)?;
+                }
+            }
+            self.bytes_written += run.len * BLOCK_SIZE;
+        }
+        Ok(runs)
+    }
+
     /// Stream cluster contents from `tmpl_file` at `src_runs` into freshly allocated free ext4 clusters.
     pub(super) fn alloc_and_stream_from(
         &mut self,
@@ -199,80 +214,4 @@ impl<'a> SafeDiskWriter<'a> {
         }
         Ok(new_runs)
     }
-}
-
-/// Evacuate any user data cluster sitting at reserved NTFS boot clusters (`0`, `1`, or `>= volume_clusters`).
-pub(super) fn evacuate_reserved_clusters(
-    scan: &mut Ext4ScanResult,
-    writer: &mut SafeDiskWriter<'_>,
-    volume_clusters: u64,
-) -> io::Result<usize> {
-    let mut evacuated = 0usize;
-    let mut blk = [0u8; CLUSTER_SIZE];
-
-    for node in scan.nodes.values_mut() {
-        let FsNodeKind::File { extents, .. } = &mut node.kind else {
-            continue;
-        };
-        let needs_evac = extents.iter().any(|r| {
-            r.lcn
-                .map(|l| l < 2 || l + r.len > volume_clusters)
-                .unwrap_or(false)
-        });
-        if !needs_evac {
-            continue;
-        }
-        let mut updated = Vec::with_capacity(extents.len() + 2);
-        for &run in extents.iter() {
-            let Some(lcn) = run.lcn else {
-                updated.push(run);
-                continue;
-            };
-            if lcn >= 2 && lcn + run.len <= volume_clusters {
-                updated.push(run);
-                continue;
-            }
-            // Split run cluster-by-cluster around colliding boundary
-            for i in 0..run.len {
-                let c = lcn + i;
-                if c >= 2 && c < volume_clusters {
-                    updated.push(ExtentRun {
-                        lcn: Some(c),
-                        len: 1,
-                    });
-                } else {
-                    let dst = writer.alloc_runs(1, false)?;
-                    let new_c = dst[0].lcn.unwrap();
-                    if !writer.dry_run {
-                        read_exact_at(writer.file, c * BLOCK_SIZE, &mut blk)?;
-                        write_all_at(writer.file, new_c * BLOCK_SIZE, &blk)?;
-                    }
-                    writer.bytes_written += BLOCK_SIZE;
-                    scan.data_map.clear(c);
-                    scan.data_map.set(new_c);
-                    updated.push(ExtentRun {
-                        lcn: Some(new_c),
-                        len: 1,
-                    });
-                    evacuated += 1;
-                }
-            }
-        }
-        // Coalesce adjacent runs
-        let mut coalesced: Vec<ExtentRun> = Vec::with_capacity(updated.len());
-        for r in updated {
-            if let Some(last) = coalesced.last_mut() {
-                if let (Some(a), Some(b)) = (last.lcn, r.lcn) {
-                    if a + last.len == b {
-                        last.len += r.len;
-                        continue;
-                    }
-                }
-            }
-            coalesced.push(r);
-        }
-        *extents = coalesced;
-    }
-
-    Ok(evacuated)
 }

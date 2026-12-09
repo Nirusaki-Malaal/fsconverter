@@ -57,9 +57,7 @@ pub fn recover(
             Ok(RecoveryOutcome::StagingDiscarded)
         }
         Recovery::ResumeMerge(transaction) => {
-            // A failed fsync can leave the merge record visible only in cache.
-            // Reflush it before any recovery attempt changes the source.
-            journal.flush()?;
+            journal.ensure_merge_record(transaction)?;
             finish_merge(journal, backend, transaction)?;
             Ok(RecoveryOutcome::MergeCompleted)
         }

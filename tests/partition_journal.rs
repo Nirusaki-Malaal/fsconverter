@@ -104,10 +104,22 @@ fn gpt_fixture(partition_mib: u64) -> (tempfile::TempDir, PathBuf, LoopDevice, P
 }
 
 fn populate_ntfs_partition(fixture: &Path, partition: &Path, payload: &[u8]) {
+    populate_ntfs_partition_at_size(fixture, partition, payload, 128);
+}
+
+fn populate_ntfs_partition_at_size(
+    fixture: &Path,
+    partition: &Path,
+    payload: &[u8],
+    volume_mib: u64,
+) {
     use std::io::{Seek, SeekFrom};
 
     let volume = fixture.join("volume.ntfs");
-    File::create(&volume).unwrap().set_len(128 * MIB).unwrap();
+    File::create(&volume)
+        .unwrap()
+        .set_len(volume_mib * MIB)
+        .unwrap();
     checked(
         Command::new("mkntfs")
             .args([
@@ -134,7 +146,10 @@ fn populate_ntfs_partition(fixture: &Path, partition: &Path, payload: &[u8]) {
 
     let mut source = File::open(volume).unwrap();
     let mut target = open(partition);
-    assert_eq!(io::copy(&mut source, &mut target).unwrap(), 128 * MIB);
+    assert_eq!(
+        io::copy(&mut source, &mut target).unwrap(),
+        volume_mib * MIB
+    );
     let mut primary = [0; 512];
     source.read_exact_at(&mut primary, 0).unwrap();
     let end = target.seek(SeekFrom::End(0)).unwrap();
@@ -328,7 +343,10 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
         if interrupted_stage.replace(false) {
             return Err(io::Error::other("test stopped before merge intent"));
         }
-        Ok(())
+        let source = File::open(source)?;
+        let reader =
+            ext4_to_ntfs::ext4::Ext4Reader::open(&source, tx.layout.snapshot_range().start)?;
+        Ok(reader.scan()?.data_map)
     };
     let verify = |target: &Path| {
         Filesystem::Btrfs.check(target)?;
@@ -559,9 +577,14 @@ fn killed_conversion_recovers_after_kernel_claims_are_released() {
     check_process_interruption("staging");
     check_process_interruption("merge");
     check_process_interruption("mid-merge");
-    check_process_interruption("ext4-mid-merge");
     check_process_interruption("ntfs-trailer");
     check_process_interruption("ntfs-source-mid-merge");
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper and filesystem tools"]
+fn killed_reverse_conversion_recovers_after_kernel_claims_are_released() {
+    check_process_interruption("ext4-mid-merge");
     check_process_interruption("ntfs-btrfs-mid-merge");
     check_process_interruption("btrfs-ntfs-mid-merge");
 }
@@ -572,11 +595,16 @@ fn check_process_interruption(phase: &str) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
 
-    let (fixture, disk, _loop, partition) = gpt_fixture(256);
+    let partition_mib = if phase == "ntfs-btrfs-mid-merge" {
+        512
+    } else {
+        256
+    };
+    let (fixture, disk, _loop, partition) = gpt_fixture(partition_mib);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
     let tree = fixture.path().join("tree");
     std::fs::create_dir(&tree).unwrap();
-    let payload = b"durable across SIGKILL";
+    let payload = &[0x53; 8192];
     std::fs::write(tree.join("payload"), payload).unwrap();
     if matches!(phase, "ext4-mid-merge" | "btrfs-ntfs-mid-merge") {
         checked(
@@ -593,7 +621,7 @@ fn check_process_interruption(phase: &str) {
                 .arg(&partition),
         );
     } else if matches!(phase, "ntfs-source-mid-merge" | "ntfs-btrfs-mid-merge") {
-        populate_ntfs_partition(fixture.path(), &partition, payload);
+        populate_ntfs_partition_at_size(fixture.path(), &partition, payload, partition_mib / 2);
     } else {
         checked(
             Command::new("mkfs.ext4")
@@ -705,7 +733,14 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
     // Simulate the kernel releasing its mapper devices on restart. No calls
     // to the converter's Rust cleanup code run after SIGKILL.
     let block = open(&partition);
-    let journal = Journal::new(&block, 256 * MIB, [0x11; 16]).unwrap();
+    let journal = Journal::new(&block, partition_mib * MIB, [0x11; 16]).unwrap();
+    if phase == "merge" {
+        // Simulate a persisted first sector of the primary merge record.
+        // The separately flushed intent must still permit actual mapper recovery.
+        let merge = partition_mib * MIB - JOURNAL_BYTES + 4096;
+        block.write_all_at(&[0; 4096 - 512], merge + 512).unwrap();
+        block.sync_all().unwrap();
+    }
     let recovery = journal.inspect().unwrap();
     if let Recovery::Staging(tx) | Recovery::ResumeMerge(tx) = recovery {
         let operation = tx
@@ -745,7 +780,9 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
     if phase == "ntfs-trailer" {
         // Model a torn write to the physical backup after the mapped volume
         // was merged. It may be regenerated from the validated bounded copy.
-        block.write_all_at(&[0xa5; 256], 256 * MIB - 512).unwrap();
+        block
+            .write_all_at(&[0xa5; 256], partition_mib * MIB - 512)
+            .unwrap();
         block.sync_all().unwrap();
     } else if phase.ends_with("mid-merge") {
         let pending = std::fs::read_to_string(&pending_file).unwrap();
@@ -884,8 +921,8 @@ fn ntfs_import_accepts_a_shrunk_volume_with_a_physical_alternate() {
             .arg(&volume),
     );
     let input = fixture.path().join("payload");
-    let payload = b"file on pre-shrunk volume";
-    std::fs::write(&input, payload).unwrap();
+    let payload = b"file on pre-shrunk volume".repeat(512);
+    std::fs::write(&input, &payload).unwrap();
     checked(
         Command::new("ntfscp")
             .arg(&volume)
@@ -946,10 +983,10 @@ fn ntfs_import_accepts_a_shrunk_volume_with_a_physical_alternate() {
 fn ntfs_to_btrfs_partition_preserves_data_and_boundaries() {
     use ext4_to_ntfs::image::partition_conversion;
 
-    let (fixture, disk, _device, partition) = gpt_fixture(256);
+    let (fixture, disk, _device, partition) = gpt_fixture(512);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
     let payload = vec![0x5a; 4 * MIB as usize];
-    populate_ntfs_partition(fixture.path(), &partition, &payload);
+    populate_ntfs_partition_at_size(fixture.path(), &partition, &payload, 256);
     let err = partition_conversion::ntfs_to_btrfs(&partition, false).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     assert!(status(&partition).contains("No conversion journal"));
@@ -969,7 +1006,7 @@ fn ntfs_to_btrfs_partition_preserves_data_and_boundaries() {
     assert_eq!(std::fs::read(restore.join("payload")).unwrap(), payload);
     let mut trailer = [0xff; 512];
     open(&partition)
-        .read_exact_at(&mut trailer, 256 * MIB - 512)
+        .read_exact_at(&mut trailer, 512 * MIB - 512)
         .unwrap();
     assert_eq!(trailer, [0; 512]);
     assert_eq!(
@@ -1165,6 +1202,16 @@ fn direct_ntfs_export_refuses_filename_changes() {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and NTFS tools"]
 fn ext4_to_ntfs_partition_preserves_geometry_and_contents() {
+    check_ntfs_geometry_and_contents(false);
+}
+
+#[test]
+#[ignore = "requires Linux loop devices, sfdisk, device mapper, NTFS and ext4 tools"]
+fn ntfs_round_trip_preserves_geometry_and_contents() {
+    check_ntfs_geometry_and_contents(true);
+}
+
+fn check_ntfs_geometry_and_contents(round_trip: bool) {
     use ext4_to_ntfs::image::partition_conversion;
 
     let (fixture, disk, _device, partition) = gpt_fixture(256);
@@ -1206,6 +1253,13 @@ fn ext4_to_ntfs_partition_preserves_geometry_and_contents() {
         .read_exact_at(&mut backup, 256 * MIB - 512)
         .unwrap();
     assert_eq!(bpb, backup);
+    assert_eq!(
+        checked(Command::new("sfdisk").arg("--dump").arg(&disk)),
+        table
+    );
+    if !round_trip {
+        return;
+    }
 
     partition_conversion::ntfs_to_ext4(&partition, true).unwrap();
     assert!(status(&partition).contains("Recorded conversion from ntfs to ext4 is complete"));
@@ -1218,6 +1272,40 @@ fn ext4_to_ntfs_partition_preserves_geometry_and_contents() {
                     .arg(format!("cat {name}"))
                     .arg(&partition)
             ),
+            payload
+        );
+    }
+    let binary = env!("CARGO_BIN_EXE_partition-converter");
+    let blocked = Command::new(binary)
+        .arg("preflight")
+        .arg(&partition)
+        .args(["ext4", "ntfs"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("non-default POSIX ownership or modes")
+    );
+
+    // Grow the filesystem inside the original GPT partition. Its completed
+    // journal refers to the old size, while the new transaction uses 144 MiB.
+    checked(Command::new("resize2fs").arg(&partition).arg("144M"));
+    Filesystem::Ext4.check(&partition).unwrap();
+    checked(Command::new(binary).arg("preflight").arg(&partition).args([
+        "ext4",
+        "ntfs",
+        "--allow-lossy-metadata",
+    ]));
+    checked(Command::new(binary).arg("convert").arg(&partition).args([
+        "ext4",
+        "ntfs",
+        "--commit",
+        "--allow-lossy-metadata",
+    ]));
+    Filesystem::Ntfs.check(&partition).unwrap();
+    for name in ["/payload", "/link"] {
+        assert_eq!(
+            checked(Command::new("ntfscat").arg(&partition).arg(name)),
             payload
         );
     }

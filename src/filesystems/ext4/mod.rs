@@ -1046,23 +1046,15 @@ impl<'a> Ext4Reader<'a> {
                         let (extents, has_preallocation) =
                             self.get_inode_extents(&raw, file_size)?;
                         preallocated_files += usize::from(has_preallocation);
-                        if file_size <= 512 {
-                            FsNodeKind::File {
-                                size: file_size,
-                                inline_data: Some(self.read_runs_bytes(extents, file_size)?),
-                                extents: Vec::new(),
+                        for run in &extents {
+                            if let Some(lcn) = run.lcn {
+                                data_map.set_range(lcn, run.len);
                             }
-                        } else {
-                            for run in &extents {
-                                if let Some(lcn) = run.lcn {
-                                    data_map.set_range(lcn, run.len);
-                                }
-                            }
-                            FsNodeKind::File {
-                                size: file_size,
-                                inline_data: None,
-                                extents,
-                            }
+                        }
+                        FsNodeKind::File {
+                            size: file_size,
+                            inline_data: None,
+                            extents,
                         }
                     }
                 }

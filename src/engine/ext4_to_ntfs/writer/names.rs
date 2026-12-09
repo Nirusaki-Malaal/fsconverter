@@ -1,17 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 
-use crate::adapters::ntfs::sanitize_dir_names;
-use crate::filesystems::ext4::{Ext4ScanResult, FsNodeKind, BLOCK_SIZE};
 use super::super::format::{
-    align8, build_file_name_value, make_mft_ref, put_u64, resident_attr_size, str_to_utf16,
-    unix_to_ntfs_time, DirIndexItem, CLUSTER_SIZE, FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY,
-    FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT, FILE_ATTR_SPARSE_FILE, MFT_ATTRS_OFFSET,
-    MFT_END_ATTR_SIZE, MFT_RECORD_SIZE, STANDARD_INFO_SIZE,
+    align8, build_file_name_value, make_mft_ref, str_to_utf16, unix_to_ntfs_time, DirIndexItem,
+    FILE_ATTR_ARCHIVE, FILE_ATTR_DIRECTORY, FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT,
+    FILE_ATTR_SPARSE_FILE,
 };
 use super::super::template::NtfsTemplate;
+use crate::adapters::ntfs::sanitize_dir_names;
+use crate::filesystems::ext4::{Ext4ScanResult, FsNodeKind, BLOCK_SIZE};
 
-use super::{disk::SafeDiskWriter, EXT4_ROOT_INO};
+use super::EXT4_ROOT_INO;
 
 const RENAME_PREVIEW_LIMIT: usize = 20;
 type DirectoryParents = HashMap<u32, (u32, String, String)>;
@@ -280,73 +279,6 @@ pub(super) fn audit_path_lengths(
         }
     }
     Ok(long_paths)
-}
-
-pub(super) fn promote_small_files(
-    scan: &mut Ext4ScanResult,
-    ordered_ext4_inos: &[u32],
-    ext4_to_mft: &HashMap<u32, (u64, u16)>,
-    entries: &mut DirectoryEntries,
-    writer: &mut SafeDiskWriter<'_>,
-) -> io::Result<()> {
-    // Move small-file data to clusters when its resident value and all names
-    // would exceed a base record. Update both copies of the filename metadata.
-    let mut promoted_files = HashMap::new();
-    for &ino in ordered_ext4_inos {
-        let node = scan.nodes.get_mut(&ino).unwrap();
-        let FsNodeKind::File {
-            inline_data,
-            extents,
-            ..
-        } = &mut node.kind
-        else {
-            continue;
-        };
-        let Some(bytes) = inline_data.as_ref() else {
-            continue;
-        };
-        let fn_vals = entries.filenames.get_mut(&ino).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("ext4 file inode {ino} has no name"),
-            )
-        })?;
-        let name_attrs_size: usize = fn_vals
-            .iter()
-            .map(|value| resident_attr_size(0, value.len()))
-            .sum();
-        let record_size = MFT_ATTRS_OFFSET
-            + resident_attr_size(0, STANDARD_INFO_SIZE)
-            + name_attrs_size
-            + resident_attr_size(0, bytes.len())
-            + MFT_END_ATTR_SIZE;
-        if record_size <= MFT_RECORD_SIZE || bytes.is_empty() {
-            continue;
-        }
-
-        let cluster_count = bytes.len().div_ceil(CLUSTER_SIZE) as u64;
-        let runs = writer.alloc_runs(cluster_count, false)?;
-        writer.write_runs(&runs, bytes)?;
-        for run in &runs {
-            scan.data_map.set_range(run.lcn.unwrap(), run.len);
-        }
-        *inline_data = None;
-        *extents = runs;
-
-        let allocated_size = cluster_count * BLOCK_SIZE;
-        for value in fn_vals {
-            put_u64(value, 0x28, allocated_size);
-        }
-        let (mft_no, seq) = ext4_to_mft[&ino];
-        promoted_files.insert(make_mft_ref(mft_no, seq), allocated_size);
-    }
-    for item in entries.indexes.values_mut().flatten() {
-        if let Some(&allocated_size) = promoted_files.get(&item.child_ref) {
-            put_u64(&mut item.fn_value, 0x28, allocated_size);
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -5,12 +5,13 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-use crate::filesystems::ext4::{Ext4ScanResult, FsNodeKind};
 use super::format::{
-    assemble_mft_record, decode_runlist, encode_runlist, get_u16, get_u32, parse_mft_attrs,
-    rewrite_attr_mapping_pairs, AT_BITMAP, AT_INDEX_ALLOCATION, AT_INDEX_ROOT, MFT_RECORD_SIZE,
+    assemble_mft_record, build_non_resident_attr, decode_runlist, encode_runlist, get_u16, get_u32,
+    get_u64, parse_mft_attrs, put_u64, rewrite_attr_mapping_pairs, AT_BITMAP, AT_DATA,
+    AT_FILE_NAME, AT_INDEX_ALLOCATION, AT_INDEX_ROOT, MFT_RECORD_SIZE,
 };
 use super::template::NtfsTemplate;
+use crate::filesystems::ext4::{Ext4ScanResult, FsNodeKind, BLOCK_SIZE};
 
 mod directory;
 mod disk;
@@ -18,11 +19,27 @@ mod file_record;
 mod names;
 mod volume;
 
-use disk::{evacuate_reserved_clusters, SafeDiskWriter};
+use disk::SafeDiskWriter;
 
 const EXT4_ROOT_INO: u32 = 2;
 const NTFS_ROOT_MFT: u64 = 5;
 const NTFS_ROOT_SEQ: u16 = 5;
+const NTFS_LOG_MFT: usize = 2;
+
+fn minimum_log_bytes(volume_bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    // A conservative minimum based on Windows 11 chkdsk measurements. The
+    // one-percent rule for small volumes tapers off on larger volumes.
+    (volume_bytes.div_ceil(100))
+        .min(4 * MIB + volume_bytes.div_ceil(800))
+        .clamp(2 * MIB, 64 * MIB)
+        .next_multiple_of(8192)
+}
+
+fn resize_logfile_name(value: &mut [u8], size: u64) {
+    put_u64(value, 0x28, size);
+    put_u64(value, 0x30, size);
+}
 
 pub struct ConversionReport {
     pub verification: HashMap<u32, Vec<(String, u32)>>,
@@ -33,7 +50,6 @@ pub struct ConversionReport {
     pub special_files_skipped: usize,
     pub fragmented_attrlist_files: usize,
     pub sparse_files: usize,
-    pub evacuated_clusters: usize,
     pub total_mft_records: usize,
     pub ntfs_meta_clusters: u64,
     pub user_data_clusters: u64,
@@ -48,7 +64,7 @@ pub struct ConversionReport {
 
 pub fn convert_ext4_to_ntfs(
     target_file: &File,
-    mut scan: Ext4ScanResult,
+    scan: Ext4ScanResult,
     label: &str,
     part_start_sector: u64,
     temp_dir: &Path,
@@ -58,6 +74,7 @@ pub fn convert_ext4_to_ntfs(
     // 1. Generate canonical NTFS 3.1 system template in sparse temp file
     let mut tmpl = NtfsTemplate::generate(scan.dev_bytes, label, part_start_sector, temp_dir)?;
     let volume_clusters = tmpl.volume_clusters;
+    super::check_payload_locations(&scan, volume_clusters)?;
 
     let mut writer = SafeDiskWriter::new(
         target_file,
@@ -66,14 +83,12 @@ pub fn convert_ext4_to_ntfs(
         scan.ext4_free_map.clone(),
     );
 
-    // 2. Evacuate any user file clusters colliding with $Boot (0..1) or Backup $Boot (>= volume_clusters)
-    let evacuated_clusters = evacuate_reserved_clusters(&mut scan, &mut writer, volume_clusters)?;
-
-    // 3. Relocate all template non-resident system attributes into free ext4 space
+    // Relocate all template non-resident system attributes into free ext4 space
     //    Skip MFT 0 ($MFT), 1 ($MFTMirr), 6 ($Bitmap), 7 ($Boot), 8 ($BadClust)
     let nr_tmpl = tmpl.mft_records.len();
     let mut mft_records: Vec<[u8; MFT_RECORD_SIZE]> = tmpl.mft_records.clone();
     let mut root_base_attrs: Vec<Vec<u8>> = Vec::new();
+    let log_bytes = minimum_log_bytes(volume_clusters * BLOCK_SIZE);
 
     for rec_idx in 0..nr_tmpl {
         if matches!(rec_idx, 0 | 1 | 6 | 7 | 8) {
@@ -83,14 +98,37 @@ pub fn convert_ext4_to_ntfs(
             continue;
         }
         let attrs = parse_mft_attrs(&mft_records[rec_idx]);
+        let grow_log = rec_idx == NTFS_LOG_MFT
+            && attrs.iter().any(|attr| {
+                get_u32(attr, 0) == AT_DATA
+                    && attr[8] == 1
+                    && attr[9] == 0
+                    && get_u64(attr, 48) < log_bytes
+            });
         let mut new_attrs = Vec::with_capacity(attrs.len());
-        for a in attrs {
+        for mut a in attrs {
             let atype = get_u32(&a, 0);
             if rec_idx == 5 && matches!(atype, AT_INDEX_ROOT | AT_INDEX_ALLOCATION | AT_BITMAP) {
                 // Root directory's $I30 index will be rebuilt with merged system + user entries
                 continue;
             }
-            if a[8] == 1 {
+            if grow_log && atype == AT_DATA && a[9] == 0 {
+                let clusters = log_bytes / BLOCK_SIZE;
+                let runs = writer.alloc_filled(clusters, 0xff)?;
+                new_attrs.push(build_non_resident_attr(
+                    AT_DATA,
+                    &[],
+                    0,
+                    get_u16(&a, 14),
+                    0,
+                    clusters as i64 - 1,
+                    log_bytes,
+                    log_bytes,
+                    log_bytes,
+                    None,
+                    &encode_runlist(&runs),
+                ));
+            } else if a[8] == 1 {
                 // Non-resident attribute -> relocate its clusters into free ext4 space
                 let mp_ofs = get_u16(&a, 32) as usize;
                 let src_runs = decode_runlist(&a[mp_ofs..])
@@ -99,7 +137,18 @@ pub fn convert_ext4_to_ntfs(
                 let new_mp = encode_runlist(&dst_runs);
                 new_attrs.push(rewrite_attr_mapping_pairs(&a, &new_mp));
             } else {
+                if grow_log && atype == AT_FILE_NAME {
+                    let offset = usize::from(get_u16(&a, 20));
+                    resize_logfile_name(&mut a[offset..], log_bytes);
+                }
                 new_attrs.push(a);
+            }
+        }
+        if grow_log {
+            for entry in &mut tmpl.root_system_entries {
+                if entry.child_ref & 0x0000_ffff_ffff_ffff == NTFS_LOG_MFT as u64 {
+                    resize_logfile_name(&mut entry.fn_value, log_bytes);
+                }
             }
         }
         if rec_idx == 5 {
@@ -141,16 +190,9 @@ pub fn convert_ext4_to_ntfs(
     // Pre-size mft_records to hold all base records
     mft_records.resize(next_mft_no as usize, [0u8; MFT_RECORD_SIZE]);
 
-    let mut entries =
+    let entries =
         names::build_directory_entries(&scan, &ordered_ext4_inos, &ext4_to_mft, &tmpl, verify)?;
     let windows_long_paths = names::audit_path_lengths(&entries, &ext4_to_mft)?;
-    names::promote_small_files(
-        &mut scan,
-        &ordered_ext4_inos,
-        &ext4_to_mft,
-        &mut entries,
-        &mut writer,
-    )?;
     let names::DirectoryEntries {
         verification,
         rename_count,
@@ -234,7 +276,6 @@ pub fn convert_ext4_to_ntfs(
         special_files_skipped: scan.skipped_special,
         fragmented_attrlist_files,
         sparse_files,
-        evacuated_clusters,
         total_mft_records: stats.mft_records,
         ntfs_meta_clusters: stats.metadata_clusters,
         user_data_clusters: stats.user_clusters,
@@ -246,4 +287,18 @@ pub fn convert_ext4_to_ntfs(
         windows_long_paths,
         committed: !dry_run,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::minimum_log_bytes;
+
+    #[test]
+    fn sizes_log_at_windows_small_volume_boundaries() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(minimum_log_bytes(128 * MIB - 4096), 2 * MIB);
+        assert_eq!(minimum_log_bytes(201 * MIB - 4096), 2064 * 1024);
+        assert_eq!(minimum_log_bytes(384 * MIB - 4096), 3936 * 1024);
+        assert_eq!(minimum_log_bytes(64 * 1024 * MIB - 4096), 64 * MIB);
+    }
 }

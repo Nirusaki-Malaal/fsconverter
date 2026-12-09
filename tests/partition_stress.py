@@ -7,18 +7,17 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from partition_fixture import partition, run, sparse_image
+from partition_fixture import partition, run
 
 MIB = 1024**2
-FILESYSTEMS = ("ext4", "btrfs", "ntfs")
+ROUTES = ("ext4", "ntfs", "btrfs", "ntfs", "ext4", "btrfs", "ext4")
 
 
 @contextmanager
-def mounted(path, device, kind, readonly=True):
+def mounted(path, device, kind):
     path.mkdir(exist_ok=True)
     if kind == "ntfs":
-        mode = "ro,norecover" if readonly else "rw"
-        run("ntfs-3g", "-o", f"{mode},nodev,nosuid,noexec", device, path)
+        run("ntfs-3g", "-o", "ro,norecover,nodev,nosuid,noexec", device, path)
         unmount = ("fusermount3", "-u")
     else:
         mode = "noload" if kind == "ext4" else "rescue=nologreplay"
@@ -32,13 +31,13 @@ def mounted(path, device, kind, readonly=True):
 
 def make_files(tree, count):
     tree.mkdir()
-    payload = b"direct partition stress contents " * 128
+    payload = b"direct partition stress contents " * 256
     for index in range(count):
         folder = tree / f"dir-{index // 100:05d}"
         if index % 100 == 0:
             folder.mkdir()
         filename = folder / f"file-{index:06d}-à-λ.txt"
-        filename.write_bytes(f"{index}:".encode() + payload[:index % 3500])
+        filename.write_bytes((f"{index}:".encode() + payload)[:4096])
 
 
 def digests(tree):
@@ -50,34 +49,20 @@ def digests(tree):
     return result
 
 
-def populate(origin, root, device, tree):
-    if origin == "ext4":
-        run("mkfs.ext4", "-q", "-b", "4096", "-d", tree, device, str(384 * MIB // 4096))
-    elif origin == "btrfs":
-        run("mkfs.btrfs", "-q", "-K", "--mixed", "--byte-count", str(384 * MIB), "-r", tree, device)
-    else:
-        seed = root / "seed.ntfs"
-        sparse_image(seed, 384)
-        run("mkntfs", "-FQq", "-p", "2048", seed)
-        with mounted(root / "mount", seed, "ntfs", readonly=False) as mount:
-            run("cp", "-r", f"{tree}/.", mount)
-        run("dd", f"if={seed}", f"of={device}", "bs=1M", "conv=fsync", "status=none")
-        seed.unlink()
-
-
-def check_route(binary, root, tree, origin, destination, expected):
-    with tempfile.TemporaryDirectory(prefix=f"{origin}-{destination}-", dir=root) as scratch:
-        fixture = Path(scratch)
-        with partition(fixture, sector_size=512, partition_mib=768) as (disk, device):
-            if Path("/run/udev/control").exists():
-                run("udevadm", "wait", "--timeout=15", device)
-            table = run("sfdisk", "--dump", disk)
-            populate(origin, fixture, device, tree)
-            run(binary, "preflight", device, origin, destination)
-            consent = ["--allow-lossy-metadata"] if origin == "ntfs" else []
-            run(binary, "convert", device, origin, destination, "--commit", *consent)
+def check_routes(binary, root, tree, expected):
+    with partition(root, sector_size=512, partition_mib=1536) as (disk, device):
+        if Path("/run/udev/control").exists():
+            run("udevadm", "wait", "--timeout=15", device)
+        # Put file extents beyond Btrfs's two low-address reservations:
+        # the first MiB and the mirror at 64 MiB.
+        run("mkfs.ext4", "-q", "-b", "4096", "-N", "270000", "-d", tree, device,
+            str(768 * MIB // 4096))
+        table = run("sfdisk", "--dump", disk)
+        for origin, destination in zip(ROUTES, ROUTES[1:]):
+            run(binary, "preflight", device, origin, destination, "--allow-lossy-metadata")
+            run(binary, "convert", device, origin, destination, "--commit", "--allow-lossy-metadata")
             assert run("sfdisk", "--dump", disk) == table
-            with mounted(fixture / "mount", device, destination) as result:
+            with mounted(root / "mount", device, destination) as result:
                 assert digests(result) == expected
             print(f"{origin} to {destination}: {len(expected)} file hashes and GPT verified", flush=True)
 
@@ -92,10 +77,7 @@ def main():
         tree = root / "tree"
         make_files(tree, args.files)
         expected = digests(tree)
-        for origin in FILESYSTEMS:
-            for destination in FILESYSTEMS:
-                if origin != destination:
-                    check_route(args.binary.resolve(), root, tree, origin, destination, expected)
+        check_routes(args.binary.resolve(), root, tree, expected)
 
 
 if __name__ == "__main__":

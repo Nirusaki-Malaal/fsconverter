@@ -32,10 +32,42 @@ pub fn inspect(
     destination: Filesystem,
     expected_uuid: Option<&str>,
 ) -> io::Result<Layout> {
-    Route::between(source, destination)?;
+    inspect_with_consent(path, source, destination, expected_uuid, false)
+}
+
+pub fn inspect_with_consent(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    expected_uuid: Option<&str>,
+    allow_permissions_loss: bool,
+) -> io::Result<Layout> {
+    let route = Route::between(source, destination)?;
     let partition = Partition::open(path)?;
     partition.verify_uuid(expected_uuid)?;
-    check_partition(&partition, source, destination)
+    let layout = check_partition(&partition, source, destination)?;
+    if source == Filesystem::Ext4 {
+        protected_ext4_payload(&partition.file, layout, route, allow_permissions_loss)?;
+    }
+    Ok(layout)
+}
+
+pub(super) fn protected_ext4_payload(
+    file: &std::fs::File,
+    layout: Layout,
+    route: Route,
+    allow_permissions_loss: bool,
+) -> io::Result<super::bitmap::BitSet> {
+    let reader = crate::adapters::ext4::open(file, layout.snapshot_range().start)?;
+    let scan = reader.scan()?;
+    match route {
+        Route::Ext4ToNtfs => {
+            crate::engine::ext4_to_ntfs::check_export_metadata(&scan, allow_permissions_loss)?;
+        }
+        Route::Ext4ToBtrfs => crate::engine::btrfs::check_payload_locations(&scan.data_map)?,
+        _ => unreachable!("no-copy route was checked before opening the partition"),
+    }
+    Ok(scan.data_map)
 }
 
 pub(super) fn check_partition(
@@ -43,25 +75,18 @@ pub(super) fn check_partition(
     source: Filesystem,
     destination: Filesystem,
 ) -> io::Result<Layout> {
-    let completed = check_available(partition, source)?;
+    check_available(partition, source)?;
     if destination == Filesystem::Ntfs && u32::try_from(partition.ntfs_start_sector()?).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "partition start does not fit the NTFS boot record",
         ));
     }
-    let layout = match source {
+    match source {
         Filesystem::Ext4 => check_ext4_partition(partition, destination),
         Filesystem::Btrfs => check_btrfs_partition(partition),
         Filesystem::Ntfs => check_ntfs_partition(partition),
-    }?;
-    if completed.is_some_and(|expected| expected != layout) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "filesystem bounds differ from the last completed partition conversion",
-        ));
     }
-    Ok(layout)
 }
 
 fn check_ext4_partition(partition: &Partition, destination: Filesystem) -> io::Result<Layout> {
@@ -204,23 +229,34 @@ fn check_btrfs_partition(partition: &Partition) -> io::Result<Layout> {
 }
 
 fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
-    partition.ntfs_start_sector()?;
-    let mut primary = [0; NTFS_SECTOR as usize];
-    partition.file.read_exact_at(&mut primary, 0)?;
-    let bytes = ntfs_volume_bytes(&primary)?;
-    let bounded = bytes.checked_next_multiple_of(CHUNK).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid aligned NTFS volume size",
-        )
-    })?;
+    let bounded = ntfs_checked_bytes(partition)?
+        .checked_next_multiple_of(CHUNK)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid aligned NTFS volume size",
+            )
+        })?;
     if partition.bytes.saturating_sub(bounded) < JOURNAL_BYTES + 3 * CHUNK {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
             "NTFS leaves no usable snapshot and journal space in the partition tail",
         ));
     }
-    let layout = Layout::new(partition.bytes, bounded)?;
+    Layout::new(partition.bytes, bounded)
+}
+
+pub(super) fn ntfs_checked_bytes(partition: &Partition) -> io::Result<u64> {
+    partition.ntfs_start_sector()?;
+    let mut primary = [0; NTFS_SECTOR as usize];
+    partition.file.read_exact_at(&mut primary, 0)?;
+    let bytes = ntfs_volume_bytes(&primary)?;
+    if !(NTFS_SECTOR..=partition.bytes).contains(&bytes) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTFS volume extends outside the partition",
+        ));
+    }
     let mut backup = [0; NTFS_SECTOR as usize];
     partition
         .file
@@ -241,15 +277,15 @@ fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
             "NTFS boot records do not have a matching alternate copy",
         ));
     }
-    Ok(layout)
+    Ok(bytes)
 }
 
-fn check_available(partition: &Partition, source: Filesystem) -> io::Result<Option<Layout>> {
+pub(super) fn check_available(partition: &Partition, source: Filesystem) -> io::Result<()> {
     require_snapshot_alignment(&partition.file, CHUNK)?;
     let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
     match journal.inspect()? {
-        Recovery::Empty => Ok(None),
-        Recovery::Complete(tx) if tx.destination == source => Ok(Some(tx.layout)),
+        Recovery::Empty => Ok(()),
+        Recovery::Complete(tx) if tx.destination == source => Ok(()),
         Recovery::Complete(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "selected source differs from the last completed partition conversion",

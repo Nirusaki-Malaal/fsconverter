@@ -180,9 +180,53 @@ impl Converter {
                 && self
                     .partition
                     .as_ref()
-                    .is_some_and(|device| device.filesystem == Some(Filesystem::Ntfs)),
+                    .is_some_and(|p| p.filesystem == Some(Filesystem::Ntfs)),
             |form| {
-                let label = if self.target == Some(Filesystem::Btrfs) {
+                let mut row = div().flex().gap_2().items_center().child(button(
+                    "mapping",
+                    "Choose SID map",
+                    false,
+                    !locked,
+                    cx.listener(|this, _, _, cx| this.choose_ntfs_mapping(cx)),
+                ));
+                if let Some(path) = &self.ntfs_mapping {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    row = row
+                        .child(div().min_w_0().truncate().text_sm().child(name))
+                        .child(button(
+                            "clear-mapping",
+                            "Clear",
+                            false,
+                            !locked,
+                            cx.listener(|this, _, _, cx| {
+                                this.ntfs_mapping = None;
+                                this.allow_loss = false;
+                                this.clear_validation();
+                                cx.notify();
+                            }),
+                        ));
+                }
+                form.child(row)
+            },
+        )
+        .when(
+            self.target.is_some()
+                && self.partition.as_ref().is_some_and(|device| {
+                    device.filesystem == Some(Filesystem::Ntfs)
+                        || self.target == Some(Filesystem::Ntfs)
+                }),
+            |form| {
+                let label = if self.target == Some(Filesystem::Ntfs) {
+                    "Allow replacement of Linux ownership and permissions"
+                } else if self.ntfs_mapping.is_some() && self.target == Some(Filesystem::Btrfs) {
+                    "Allow POSIX ACL projection and replacement of creation and change times"
+                } else if self.ntfs_mapping.is_some() {
+                    "Allow projection of Windows permissions to POSIX ACLs"
+                } else if self.target == Some(Filesystem::Btrfs) {
                     "Allow replacement of Windows ownership, ACLs, creation and change times"
                 } else {
                     "Allow replacement of Windows ownership and ACLs"

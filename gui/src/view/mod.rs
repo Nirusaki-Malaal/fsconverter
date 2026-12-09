@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ext4_to_ntfs::adapters::Filesystem;
-use gpui::{AppContext, Context, FocusHandle, Window};
+use gpui::{AppContext, Context, FocusHandle, PathPromptOptions, Window};
 
 use crate::job::{self, Event, Failure, Job, Stage};
 use crate::partitions::{self, Entry};
@@ -32,6 +32,8 @@ pub struct Converter {
     partition: Option<Entry>,
     target: Option<Filesystem>,
     allow_loss: bool,
+    ntfs_mapping: Option<PathBuf>,
+    choosing_mapping: bool,
     state: State,
     confirm: bool,
     partitions: Option<Vec<Entry>>,
@@ -49,6 +51,8 @@ impl Converter {
             partition: None,
             target: None,
             allow_loss: false,
+            ntfs_mapping: None,
+            choosing_mapping: false,
             state: State::Loading,
             confirm: false,
             partitions: None,
@@ -64,6 +68,7 @@ impl Converter {
     fn controls_locked(&self) -> bool {
         self.is_running()
             || matches!(self.state, State::Loading)
+            || self.choosing_mapping
             || self.confirm
             || self.pending_recovery.is_some()
     }
@@ -79,6 +84,7 @@ impl Converter {
         self.partition = Some(partition);
         self.target = None;
         self.allow_loss = false;
+        self.ntfs_mapping = None;
     }
 
     fn refresh_partitions(&mut self, cx: &mut Context<Self>) {
@@ -125,12 +131,49 @@ impl Converter {
         }).detach();
     }
 
+    fn choose_ntfs_mapping(&mut self, cx: &mut Context<Self>) {
+        if self.controls_locked() {
+            return;
+        }
+        self.choosing_mapping = true;
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose an NTFS SID mapping file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update(cx, |this, cx| {
+                this.choosing_mapping = false;
+                match result {
+                    Ok(Ok(Some(mut paths))) => {
+                        this.ntfs_mapping = paths.pop();
+                        this.allow_loss = false;
+                        this.clear_validation();
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        this.state = State::Failed(Failure {
+                            code: "FS-PICKER".into(),
+                            message: "The desktop file picker could not open.".into(),
+                        })
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn start_recovery(&mut self, cx: &mut Context<Self>) {
         if let Some(partition) = self.pending_recovery.take() {
             let path = partition.path;
             let receiver = job::start_recovery(path.clone(), partition.uuid);
             self.partition = None;
             self.target = None;
+            self.ntfs_mapping = None;
             self.monitor(receiver, Some(State::Recovered(path)), cx);
         }
     }
@@ -147,6 +190,7 @@ impl Converter {
             partition,
             target,
             allow_loss: self.allow_loss,
+            ntfs_mapping: self.ntfs_mapping.clone(),
             commit,
         });
         self.monitor(receiver, commit.then_some(State::Complete(path)), cx);
@@ -206,6 +250,7 @@ impl Converter {
                                     ) {
                                         this.partition = None;
                                         this.target = None;
+                                        this.ntfs_mapping = None;
                                         this.partitions = None;
                                         this.reload_after_write(cx);
                                     }

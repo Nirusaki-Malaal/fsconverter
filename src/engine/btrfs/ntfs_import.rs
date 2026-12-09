@@ -1,49 +1,60 @@
+//! Convert NTFS metadata into Btrfs while retaining the NTFS file extents.
+
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::filesystems::ntfs::{dos_attributes, times as ntfs_times};
-use crate::metadata::InodeTime;
 use rustix::fs::{Timespec, Timestamps};
 
-fn restore_dos_attributes(path: &Path, output: &Path, regular: bool) -> io::Result<()> {
-    let flags = dos_attributes::read_import_flags(path)?;
-    if flags == 0 {
-        return Ok(());
-    }
+use crate::adapters::{ntfs, Filesystem};
+use crate::engine::ntfs_to_ext4;
+use crate::filesystems::ntfs::times as ntfs_times;
+use crate::image::bitmap::BitSet;
+use crate::image::checks::read_label;
+use crate::metadata::InodeTime;
 
-    let encoded = dos_attributes::encode(flags);
-    xattr::set(output, dos_attributes::XATTR, encoded.as_bytes())?;
-    if regular && flags & dos_attributes::READ_ONLY != 0 {
-        let mode = output.symlink_metadata()?.permissions().mode();
-        fs::set_permissions(output, fs::Permissions::from_mode(mode & !0o222))?;
-        if output.symlink_metadata()?.permissions().mode() & 0o222 != 0 {
-            return Err(io::Error::other(format!(
-                "read-only mode was not set on {path:?}"
-            )));
-        }
-    }
-    if xattr::get(output, dos_attributes::XATTR)?.as_deref() != Some(encoded.as_bytes()) {
-        return Err(io::Error::other(format!(
-            "DOS attributes differ on {path:?}"
-        )));
-    }
-    Ok(())
-}
+use super::{block_locations, conversion, mount::DeviceMount, tree_metadata};
 
-pub fn restore_metadata(source: &Path, destination: &Path) -> io::Result<()> {
-    super::tree_metadata::restore(source, destination, |path, output, input| {
-        restore_dos_attributes(path, output, input.is_file())?;
+pub(crate) fn stage(
+    source: &Path,
+    snapshot: &Path,
+    mapping: Option<&ntfs::permissions::Mapping>,
+) -> io::Result<BitSet> {
+    let label = read_label(source)?;
+    Filesystem::Btrfs.validate_label(&label)?;
+    let blocks = ntfs_to_ext4::stage(source, snapshot, mapping, false)?;
+    conversion::check_payload_locations(&blocks.payload)?;
+    let original = ntfs::open_checked_import(source, Filesystem::Btrfs, mapping)?;
+    let root = original.mount.path();
+    if !root.join("lost+found").try_exists()? {
+        let mut intermediate = DeviceMount::open(snapshot, Filesystem::Ext4, true)?;
+        fs::remove_dir(intermediate.path().join("lost+found"))?;
+        intermediate.close()?;
+    }
+    conversion::run_native_conversion(snapshot, &label)?;
+    let mut converted = DeviceMount::open(snapshot, Filesystem::Btrfs, true)?;
+    conversion::finish_native_conversion(converted.path(), &label)?;
+    if mapping.is_some() {
+        ntfs::permissions::restore_tree(root, converted.path())?;
+    }
+    tree_metadata::restore(root, converted.path(), |path, output, _| {
         let times = ntfs_times::read(path)?;
         let timespec = |time: InodeTime| Timespec {
             tv_sec: time.seconds,
             tv_nsec: time.nanos as _,
         };
-        let stamp = Timestamps {
-            last_access: timespec(times.accessed),
-            last_modification: timespec(times.modified),
-        };
-        super::tree_metadata::set_times(output, &stamp)
-    })
+        tree_metadata::set_times(
+            output,
+            &Timestamps {
+                last_access: timespec(times.accessed),
+                last_modification: timespec(times.modified),
+            },
+        )
+    })?;
+    conversion::verify_file_tree(root, converted.path())?;
+    block_locations::verify_bound_tree(root, converted.path(), snapshot, &blocks)?;
+    converted.close()?;
+    Filesystem::Btrfs.check_output_label(snapshot, &label)?;
+    Filesystem::Btrfs.check(snapshot)?;
+    Ok(blocks.payload)
 }

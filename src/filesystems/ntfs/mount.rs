@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
@@ -12,6 +13,10 @@ pub struct ReadOnlyMount {
 
 impl ReadOnlyMount {
     pub fn open(source: &Path) -> io::Result<Self> {
+        Self::open_mapped(source, None)
+    }
+
+    pub(crate) fn open_mapped(source: &Path, mapping: Option<&Path>) -> io::Result<Self> {
         if !source.metadata()?.file_type().is_block_device() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -24,10 +29,18 @@ impl ReadOnlyMount {
             directory,
             active: false,
         };
+        let mut options =
+            OsString::from("ro,norecover,nodev,nosuid,noexec,no_def_opts,streams_interface=xattr");
+        if let Some(path) = mapping {
+            options.push(",acl,usermapping=");
+            options.push(path.as_os_str());
+        } else {
+            options.push(",fmask=0177,dmask=0077,usermapping=/dev/null");
+        }
         let result = run_tool(
             Command::new("ntfs-3g")
                 .arg("-o")
-                .arg("ro,norecover,nodev,nosuid,noexec,no_def_opts,streams_interface=xattr,fmask=0177,dmask=0077,usermapping=/dev/null")
+                .arg(options)
                 .arg(source)
                 .arg(mount.directory.path())
                 .env("LC_ALL", "C.UTF-8"),

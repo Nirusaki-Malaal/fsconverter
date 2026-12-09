@@ -8,7 +8,7 @@ use std::path::Path;
 
 use rustix::fs::{major, minor, open, Mode, OFlags};
 
-fn open_readonly(path: &Path) -> io::Result<File> {
+fn open_exclusive(path: &Path, access: OFlags) -> io::Result<File> {
     let path = path.canonicalize()?;
     let named = path.symlink_metadata()?;
     if !named.file_type().is_block_device() {
@@ -17,8 +17,7 @@ fn open_readonly(path: &Path) -> io::Result<File> {
             "recovery inspection requires a GPT partition device",
         ));
     }
-    let flags =
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::EXCL;
+    let flags = access | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::EXCL;
     let file = File::from(open(&path, flags, Mode::empty()).map_err(|error| {
         if error == rustix::io::Errno::BUSY {
             io::Error::new(
@@ -47,7 +46,10 @@ pub(crate) struct Partition {
 
 impl Partition {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut file = open_readonly(path)?;
+        Self::from_file(open_exclusive(path, OFlags::RDONLY)?)
+    }
+
+    fn from_file(mut file: File) -> io::Result<Self> {
         let sysfs = sysfs_path(file.metadata()?.rdev())?;
         if !sysfs.join("partition").try_exists()? {
             return Err(io::Error::new(

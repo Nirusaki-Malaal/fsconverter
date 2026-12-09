@@ -16,6 +16,7 @@ const MAGIC: &[u8; 8] = b"FSCJNL02";
 const STAGING: u8 = 1;
 const MERGING: u8 = 2;
 const COMPLETE: u8 = 3;
+const READY: u8 = 4;
 
 /// Three journal slots plus one isolated block for a destination trailer.
 pub const JOURNAL_BYTES: u64 = 4 * CHUNK;
@@ -65,7 +66,7 @@ impl Transaction {
     fn follows(self, completed: Self) -> bool {
         self.partition_id == completed.partition_id
             && self.operation_id != completed.operation_id
-            && self.layout == completed.layout
+            && self.layout.partition_bytes == completed.layout.partition_bytes
             && self.source == completed.destination
     }
 }
@@ -111,12 +112,31 @@ impl<'a> Journal<'a> {
         let merge = self.read(MERGING)?;
         let complete = self.read(COMPLETE)?;
         match (begin, merge, complete) {
+            // READY is durable only after the snapshot has been verified and
+            // flushed. It survives a torn write to the separate merge slot.
+            (Slot::Valid(tx), Slot::Empty | Slot::Damaged | Slot::Foreign, Slot::Ready(ready))
+                if tx == ready =>
+            {
+                Ok(Recovery::ResumeMerge(tx))
+            }
+            (Slot::Valid(tx), Slot::Valid(merge), Slot::Ready(ready))
+                if tx == ready && (tx == merge || tx.follows(merge)) =>
+            {
+                Ok(Recovery::ResumeMerge(tx))
+            }
             (
                 Slot::Empty | Slot::Foreign,
                 Slot::Empty | Slot::Foreign,
                 Slot::Empty | Slot::Foreign,
             ) => Ok(Recovery::Empty),
-            (Slot::Valid(tx), Slot::Empty, Slot::Empty) => Ok(Recovery::Staging(tx)),
+            (Slot::Valid(tx), Slot::Empty, Slot::Empty | Slot::Damaged | Slot::Foreign) => {
+                Ok(Recovery::Staging(tx))
+            }
+            (Slot::Valid(tx), Slot::Valid(prior), Slot::Damaged | Slot::Foreign)
+                if tx.follows(prior) =>
+            {
+                Ok(Recovery::Staging(tx))
+            }
             (Slot::Valid(tx), Slot::Valid(next), Slot::Empty | Slot::Damaged | Slot::Foreign)
                 if tx == next =>
             {
@@ -178,12 +198,25 @@ impl<'a> Journal<'a> {
         if self.inspect()? != Recovery::Staging(transaction) {
             return Err(invalid("partition journal has no matching staging record"));
         }
+        self.write(READY, transaction)?;
         self.write(MERGING, transaction)
+    }
+
+    pub(super) fn ensure_merge_record(&self, transaction: Transaction) -> io::Result<()> {
+        if self.inspect()? != Recovery::ResumeMerge(transaction) {
+            return Err(invalid("partition journal has no matching merge intent"));
+        }
+        match self.read(MERGING)? {
+            Slot::Valid(tx) if tx == transaction => self.file.sync_all(),
+            _ => self.write(MERGING, transaction),
+        }
     }
 
     /// Call after the merge finishes and the destination has been flushed and checked.
     pub fn record_complete(&self, transaction: Transaction) -> io::Result<()> {
-        if self.inspect()? != Recovery::ResumeMerge(transaction) {
+        if self.inspect()? != Recovery::ResumeMerge(transaction)
+            || !matches!(self.read(MERGING)?, Slot::Valid(tx) if tx == transaction)
+        {
             return Err(invalid("partition journal has no matching merge record"));
         }
         self.write(COMPLETE, transaction)
@@ -194,15 +227,20 @@ impl<'a> Journal<'a> {
         if self.inspect()? != Recovery::Staging(transaction) {
             return Err(invalid("only a staging transaction can be discarded"));
         }
+        if matches!(self.read(COMPLETE)?, Slot::Damaged | Slot::Foreign) {
+            if let Slot::Valid(prior) = self.read(MERGING)? {
+                self.write(COMPLETE, prior)?;
+            } else {
+                self.file.write_all_at(&[0; BLOCK], self.offset(COMPLETE))?;
+                self.file.sync_all()?;
+            }
+        }
         self.file.write_all_at(&[0; BLOCK], self.offset(STAGING))?;
         self.file.sync_all()
     }
 
-    pub(super) fn flush(&self) -> io::Result<()> {
-        self.file.sync_all()
-    }
-
     fn offset(&self, phase: u8) -> u64 {
+        let phase = if phase == READY { COMPLETE } else { phase };
         self.partition_bytes - JOURNAL_BYTES + u64::from(phase - 1) * BLOCK as u64
     }
 
@@ -211,6 +249,12 @@ impl<'a> Journal<'a> {
         self.file.read_exact_at(&mut bytes, self.offset(phase))?;
         if bytes == [0; BLOCK] {
             return Ok(Slot::Empty);
+        }
+        if phase == COMPLETE {
+            if let Some(transaction) = decode(&bytes, READY) {
+                self.check_identity(transaction)?;
+                return Ok(Slot::Ready(transaction));
+            }
         }
         let Some(transaction) = decode(&bytes, phase) else {
             let header = &bytes[..MAGIC.len()];
@@ -252,6 +296,7 @@ enum Slot {
     Empty,
     Foreign,
     Valid(Transaction),
+    Ready(Transaction),
     Damaged,
 }
 
@@ -316,14 +361,26 @@ fn filesystem(code: u8) -> Option<Filesystem> {
     }
 }
 
-fn checksum(bytes: &[u8]) -> u32 {
+pub(super) fn checksum(bytes: &[u8]) -> u32 {
     // CRC-32/ISO-HDLC, used to detect torn or damaged records.
+    const TABLE: [u32; 256] = {
+        let mut result = [0; 256];
+        let mut index = 0;
+        while index < 256 {
+            let mut crc = index as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+                bit += 1;
+            }
+            result[index] = crc;
+            index += 1;
+        }
+        result
+    };
     let mut crc = u32::MAX;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
+        crc = (crc >> 8) ^ TABLE[((crc as u8) ^ byte) as usize];
     }
     !crc
 }
@@ -407,6 +464,55 @@ mod tests {
         assert_eq!(journal.inspect().unwrap(), Recovery::ResumeMerge(tx));
         journal.record_complete(tx).unwrap();
         assert_eq!(journal.inspect().unwrap(), Recovery::Complete(tx));
+    }
+
+    #[test]
+    fn redundant_merge_intent_recovers_torn_writes_for_first_and_later_conversions() {
+        for follows_prior in [false, true] {
+            for cut in [1, 9, 64, 512, BLOCK - 4] {
+                let (file, prior) = fixture();
+                let journal = reopen(&file, prior);
+                let tx = if follows_prior {
+                    journal.begin(prior).unwrap();
+                    journal.record_merge(prior).unwrap();
+                    journal.record_complete(prior).unwrap();
+                    Transaction {
+                        operation_id: [3; 16],
+                        layout: Layout::new(prior.layout.partition_bytes, 20 * CHUNK).unwrap(),
+                        source: prior.destination,
+                        destination: prior.source,
+                        ..prior
+                    }
+                } else {
+                    prior
+                };
+                journal.begin(tx).unwrap();
+                file.write_all_at(&encode(READY, tx)[..cut], journal.offset(READY))
+                    .unwrap();
+                assert_eq!(journal.inspect().unwrap(), Recovery::Staging(tx));
+                journal.clear_staging(tx).unwrap();
+                assert_eq!(
+                    journal.inspect().unwrap(),
+                    if follows_prior {
+                        Recovery::Complete(prior)
+                    } else {
+                        Recovery::Empty
+                    }
+                );
+
+                journal.begin(tx).unwrap();
+                journal.write(READY, tx).unwrap();
+                file.write_all_at(&encode(MERGING, tx)[..cut], journal.offset(MERGING))
+                    .unwrap();
+                assert_eq!(journal.inspect().unwrap(), Recovery::ResumeMerge(tx));
+                journal.ensure_merge_record(tx).unwrap();
+                file.write_all_at(&encode(COMPLETE, tx)[..cut], journal.offset(COMPLETE))
+                    .unwrap();
+                assert_eq!(journal.inspect().unwrap(), Recovery::ResumeMerge(tx));
+                journal.record_complete(tx).unwrap();
+                assert_eq!(journal.inspect().unwrap(), Recovery::Complete(tx));
+            }
+        }
     }
 
     #[test]

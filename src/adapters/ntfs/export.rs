@@ -14,6 +14,7 @@ pub(crate) struct ExportPlan {
     pub preallocated_files: usize,
     pub verity_files: usize,
     posix_losses: usize,
+    permission_losses: usize,
 }
 
 impl ExportPlan {
@@ -38,21 +39,32 @@ impl ExportPlan {
             meta.gid,
             entry.directory,
             entry.recovery_directory,
-        ) || meta.xattrs
-            || meta.nonportable_flags
-        {
+        ) {
+            self.permission_losses += 1;
+        }
+        if meta.xattrs || meta.nonportable_flags {
             self.posix_losses += 1;
         }
     }
 
-    pub fn check_metadata(&self, error: io::ErrorKind) -> io::Result<()> {
+    pub fn check_metadata(
+        &self,
+        allow_permissions_loss: bool,
+        error: io::ErrorKind,
+    ) -> io::Result<()> {
         let mut losses = Vec::new();
         if let Some(features) = self.volume_features {
             losses.push(format!("{features} cannot be retained"));
         }
+        if self.permission_losses > 0 && !allow_permissions_loss {
+            losses.push(format!(
+                "{} inodes have non-default POSIX ownership or modes. Pass --allow-lossy-metadata to replace their permissions",
+                self.permission_losses
+            ));
+        }
         if self.posix_losses > 0 {
             losses.push(format!(
-                "{} inodes have extended attributes or non-default POSIX ownership, modes, or inode protection flags",
+                "{} inodes have extended attributes or inode protection flags",
                 self.posix_losses
             ));
         }
@@ -75,7 +87,7 @@ impl ExportPlan {
     }
 }
 
-pub(crate) fn check_filename(name: &OsStr, path: &Path) -> io::Result<()> {
+pub fn check_filename(name: &OsStr, path: &Path) -> io::Result<()> {
     if name.to_str().is_none() {
         return Err(super::super::invalid(format!(
             "NTFS export filename is not valid UTF-8: {path:?}"
@@ -106,15 +118,19 @@ mod tests {
         };
         let error = io::ErrorKind::Unsupported;
         plan.record_posix(entry);
-        assert!(plan.check_metadata(error).is_ok());
+        assert!(plan.check_metadata(false, error).is_ok());
         assert!(plan.check_omissions(error).is_err());
 
         entry.recovery_directory = false;
         plan.record_posix(entry);
         assert!(plan
-            .check_metadata(error)
+            .check_metadata(false, error)
             .unwrap_err()
             .to_string()
             .contains("1 inodes"));
+        assert!(plan.check_metadata(true, error).is_ok());
+        entry.metadata.xattrs = true;
+        plan.record_posix(entry);
+        assert!(plan.check_metadata(true, error).is_err());
     }
 }

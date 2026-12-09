@@ -10,13 +10,15 @@ use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
 
 const USAGE: &str = "Usage:
   partition-converter status GPT_PARTITION
-  partition-converter preflight GPT_PARTITION SOURCE DESTINATION
-  partition-converter convert GPT_PARTITION SOURCE DESTINATION --commit [--allow-lossy-metadata]
+  partition-converter preflight GPT_PARTITION SOURCE DESTINATION [--allow-lossy-metadata] [--ntfs-user-map FILE]
+  partition-converter convert GPT_PARTITION SOURCE DESTINATION --commit [--allow-lossy-metadata] [--ntfs-user-map FILE]
   partition-converter recover GPT_PARTITION
 
 Filesystems: ext4, ntfs, btrfs
-Conversion requires an offline GPT data partition with room after its current filesystem
-for recovery. NTFS imports require --allow-lossy-metadata.";
+All six routes preserve file block locations for supported layouts.
+Conversion requires an offline GPT partition with room for metadata recovery.
+--allow-lossy-metadata permits the route's documented permission and metadata replacements.
+A layout that would require copying or moving file data is refused.";
 
 fn usage() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, USAGE)
@@ -24,6 +26,30 @@ fn usage() -> io::Error {
 
 fn filesystem(value: &OsStr) -> io::Result<Filesystem> {
     value.to_str().ok_or_else(usage)?.parse()
+}
+
+fn options(mut flags: &[OsString]) -> io::Result<(bool, Option<&Path>, bool)> {
+    let mut allow_loss = false;
+    let mut ntfs_map = None;
+    let mut allow_shrink = false;
+    while !flags.is_empty() {
+        match flags {
+            [flag, rest @ ..] if flag == "--allow-lossy-metadata" && !allow_loss => {
+                allow_loss = true;
+                flags = rest;
+            }
+            [flag, path, rest @ ..] if flag == "--ntfs-user-map" && ntfs_map.is_none() => {
+                ntfs_map = Some(Path::new(path));
+                flags = rest;
+            }
+            [flag, rest @ ..] if flag == "--unsafe" && !allow_shrink => {
+                allow_shrink = true;
+                flags = rest;
+            }
+            _ => return Err(usage()),
+        }
+    }
+    Ok((allow_loss, ntfs_map, allow_shrink))
 }
 
 fn run() -> io::Result<()> {
@@ -48,26 +74,38 @@ fn run() -> io::Result<()> {
             let layout = partition_preflight::ext4_to_btrfs(Path::new(path))?;
             print_preflight(layout);
         }
-        [action, path, source, destination] if action == "preflight" => {
-            let layout = partition_preflight::inspect(
+        [action, path, source, destination, flags @ ..] if action == "preflight" => {
+            let (allow_loss, mapping, allow_shrink) = options(flags)?;
+            let source = filesystem(source)?;
+            let destination = filesystem(destination)?;
+            refuse_retired_mode(allow_shrink, source, destination)?;
+            if let Some(path) = mapping {
+                partition_conversion::check_ntfs_mapping(source, destination, allow_loss, path)?;
+            }
+            let layout = partition_preflight::inspect_with_consent(
                 Path::new(path),
-                filesystem(source)?,
-                filesystem(destination)?,
+                source,
+                destination,
                 None,
+                allow_loss,
             )?;
             print_preflight(layout);
         }
         [action, path, source, destination, commit, flags @ ..]
             if action == "convert" && commit == "--commit" =>
         {
-            let allow_loss = match flags {
-                [] => false,
-                [flag] if flag == "--allow-lossy-metadata" => true,
-                _ => return Err(usage()),
-            };
+            let (allow_loss, mapping, allow_shrink) = options(flags)?;
             let source = filesystem(source)?;
             let destination = filesystem(destination)?;
-            partition_conversion::convert(Path::new(path), source, destination, allow_loss, None)?;
+            refuse_retired_mode(allow_shrink, source, destination)?;
+            partition_conversion::convert_with_ntfs_mapping(
+                Path::new(path),
+                source,
+                destination,
+                allow_loss,
+                None,
+                mapping,
+            )?;
             println!(
                 "Converted {} from {source} to {destination}.",
                 Path::new(path).display()
@@ -76,6 +114,20 @@ fn run() -> io::Result<()> {
         _ => return Err(usage()),
     }
     Ok(())
+}
+
+fn refuse_retired_mode(
+    unsafe_mode: bool,
+    source: Filesystem,
+    destination: Filesystem,
+) -> io::Result<()> {
+    if !unsafe_mode {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("--unsafe {source} to {destination} was removed because it could not keep file data at its original disk locations"),
+    ))
 }
 
 fn print_preflight(layout: ext4_to_ntfs::image::partition_journal::Layout) {

@@ -144,6 +144,11 @@ pub fn read_label(path: &Path) -> io::Result<String> {
 }
 
 pub fn check_ntfs(path: &Path) -> io::Result<()> {
+    check_ntfs_flags(path)?;
+    run_tool(Command::new("ntfsfix").arg("-n").arg(path))
+}
+
+pub(crate) fn check_ntfs_flags(path: &Path) -> io::Result<()> {
     // ntfsfix checks essential structures but can succeed with the dirty flag set.
     let info = Command::new("ntfsinfo")
         .arg("-fm")
@@ -176,7 +181,7 @@ pub fn check_ntfs(path: &Path) -> io::Result<()> {
         ));
     }
 
-    run_tool(Command::new("ntfsfix").arg("-n").arg(path))
+    Ok(())
 }
 
 pub(crate) fn probe_ntfs_shutdown(path: &Path) -> io::Result<()> {

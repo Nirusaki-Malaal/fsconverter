@@ -1,10 +1,10 @@
 use std::fs::Metadata;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use crate::image::inode_pairs::InodePairs;
-use rustix::fs::{utimensat, AtFlags, Timespec, Timestamps, CWD};
+use rustix::fs::{chownat, utimensat, AtFlags, Gid, Timespec, Timestamps, Uid, CWD};
 
 pub fn restore_posix_times(_: &Path, output: &Path, input: &Metadata) -> io::Result<()> {
     let times = Timestamps {
@@ -68,6 +68,49 @@ pub fn restore(
             continue;
         }
         restore_entry(&path, &output, &input)?;
+    }
+    Ok(())
+}
+
+pub(super) fn restore_posix(source: &Path, target: &Path, metadata: &Metadata) -> io::Result<()> {
+    if metadata.is_file() || metadata.is_dir() {
+        super::protection::clear_write_protection(target)?;
+    }
+    let current = target.symlink_metadata()?;
+    if (metadata.uid(), metadata.gid()) != (current.uid(), current.gid()) {
+        chownat(
+            CWD,
+            target,
+            Some(Uid::from_raw(metadata.uid())),
+            Some(Gid::from_raw(metadata.gid())),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )?;
+    }
+    if !metadata.is_symlink() && target.symlink_metadata()?.mode() != metadata.mode() {
+        std::fs::set_permissions(
+            target,
+            std::fs::Permissions::from_mode(metadata.mode() & 0o7777),
+        )?;
+    }
+    for name in xattr::list(source)? {
+        let value =
+            xattr::get(source, &name)?.ok_or_else(|| super::invalid("source xattr disappeared"))?;
+        if xattr::get(target, &name)?.as_deref() != Some(&value) {
+            xattr::set(target, &name, &value)?;
+        }
+        if xattr::get(target, &name)?.as_deref() != Some(&value) {
+            return Err(super::invalid(format!(
+                "destination did not preserve xattr {name:?} on {source:?}"
+            )));
+        }
+    }
+    let restored = target.symlink_metadata()?;
+    if (metadata.uid(), metadata.gid(), metadata.mode())
+        != (restored.uid(), restored.gid(), restored.mode())
+    {
+        return Err(super::invalid(format!(
+            "destination did not preserve owner or mode on {source:?}"
+        )));
     }
     Ok(())
 }

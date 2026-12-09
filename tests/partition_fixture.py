@@ -35,8 +35,8 @@ def make_ext4(path, tree, mib, minimum_inodes=1024, copy_xattrs=False):
     run("mkfs.ext4", "-q", "-b", "4096", "-m", "0", "-N", str(minimum_inodes), *options, "-d", tree, path)
 
 
-def make_ntfs(path, mount, entries, streams=False):
-    sparse_image(path, 64)
+def make_ntfs(path, mount, entries, streams=False, mib=64):
+    sparse_image(path, mib)
     run("mkntfs", "-FQ", path)
     mount.mkdir()
     interface = "windows" if streams else "xattr"

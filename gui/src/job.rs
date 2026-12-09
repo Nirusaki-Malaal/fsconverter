@@ -15,12 +15,13 @@ pub struct Job {
     pub partition: Entry,
     pub target: Filesystem,
     pub allow_loss: bool,
+    pub ntfs_mapping: Option<PathBuf>,
     pub commit: bool,
 }
 
 impl Job {
     fn args(self) -> Vec<OsString> {
-        vec![
+        let mut args = vec![
             "--worker".into(),
             if self.commit { "convert" } else { "check" }.into(),
             self.partition.path.into_os_string(),
@@ -32,7 +33,9 @@ impl Job {
                 .into(),
             self.target.to_string().into(),
             if self.allow_loss { "yes" } else { "no" }.into(),
-        ]
+        ];
+        args.extend(self.ntfs_mapping.map(PathBuf::into_os_string));
+        args
     }
 }
 
@@ -64,7 +67,7 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
             );
             Ok(())
         }
-        (Some(action @ ("check" | "convert")), [origin, target, consent]) => {
+        (Some(action @ ("check" | "convert")), [origin, target, consent, mapping @ ..]) => {
             let source = origin
                 .to_str()
                 .ok_or_else(|| invalid("Invalid source."))?
@@ -78,21 +81,37 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                 Some("no") => false,
                 _ => return Err(invalid("Invalid metadata consent.")),
             };
+            let mapping = match mapping {
+                [] => None,
+                [path] => Some(Path::new(path)),
+                _ => return Err(invalid("Invalid mapping arguments.")),
+            };
             if action == "convert" {
-                return partition_conversion::convert(
+                return partition_conversion::convert_with_ntfs_mapping(
                     path,
                     source,
                     destination,
                     allow_loss,
                     Some(uuid),
+                    mapping,
                 );
             }
-            partition_conversion::validate_consent(
-                Route::between(source, destination)?,
+            if let Some(mapping) = mapping {
+                partition_conversion::check_ntfs_mapping(source, destination, allow_loss, mapping)?;
+            } else {
+                partition_conversion::validate_consent(
+                    Route::between(source, destination)?,
+                    allow_loss,
+                )?;
+            }
+            let range = partition_preflight::inspect_with_consent(
+                path,
+                source,
+                destination,
+                Some(uuid),
                 allow_loss,
-            )?;
-            let range = partition_preflight::inspect(path, source, destination, Some(uuid))?
-                .snapshot_range();
+            )?
+            .snapshot_range();
             println!("Snapshot range {}..{} bytes. The conversion will stage and verify the result before merging.", range.start, range.end);
             Ok(())
         }

@@ -1,6 +1,6 @@
 # fsconverter
 
-Convert offline GPT data partitions on Linux between **ext4**, **NTFS**, and **Btrfs** in-place across all six directions using crash-safe Device Mapper snapshots and an on-partition recovery journal.
+Convert offline GPT data partitions between **ext4**, **NTFS**, and **Btrfs** while keeping file data in its original disk blocks. All six routes check for incompatible layouts before publishing. Device Mapper snapshots and an on-partition journal protect the metadata update.
 
 > [!IMPORTANT]
 > Conversions operate on **offline GPT data partitions** only. The partition must have enough unallocated space between the end of its filesystem and the end of the partition to hold the snapshot store and 16 KiB recovery journal. If the filesystem fills the partition, shrink the filesystem first while keeping the partition boundaries intact—free space inside the filesystem counts only after a shrink.
@@ -8,7 +8,7 @@ Convert offline GPT data partitions on Linux between **ext4**, **NTFS**, and **B
 ## Prerequisites
 
 - **Rust toolchain**: Rust `1.89` or newer with Cargo
-- **System tools**: `e2fsprogs`, `ntfs-3g`, `btrfs-progs`, `rsync`, `device-mapper` (`dmsetup`), and Linux block/mount utilities (`lsblk`, `blkid`, `blockdev`)
+- **System tools**: `e2fsprogs` (including `filefrag`, `debugfs`, and `tune2fs`), `ntfs-3g`, `btrfs-progs`, `rsync`, `device-mapper` (`dmsetup`), and Linux block/mount utilities (`lsblk`, `blkid`, `blockdev`)
 - **Desktop app elevation**: `pkexec` and a running desktop polkit authentication agent
 
 Build the CLI binary:
@@ -38,7 +38,7 @@ The desktop app shares the same conversion and recovery engines as `partition-co
 | ![fsconverter desktop UI showing GPT partition discovery](docs/gui-overview.png) | ![fsconverter desktop UI with an offline ext4 partition selected](docs/gui-selected.png) |
 
 1. **Select a source**: Pick an offline GPT partition from the **Source** list (mounted partitions cannot be selected; click **Refresh** to rescan via `lsblk`).
-2. **Choose a target**: Pick `ext4`, `NTFS`, or `Btrfs`. For NTFS sources, acknowledge the metadata replacement checkbox before running preflight.
+2. **Choose a target**: Select a different filesystem from the source. For an NTFS source, review the permission mapping and metadata options.
 3. **Preflight & confirm**: Click **Run preflight** to validate alignment, filesystem bounds, and reserved tail space without modifying the source. Review the **Activity** log (use **Copy log** if needed), then click **Review conversion** → **Confirm conversion**.
 4. **Monitor stages**: The progress bar tracks `Checking source` → `Preparing partition snapshot` → `Converting filesystem` → `Verifying output` → `Merging into partition`.
 5. **Recover**: Click **Recover…** on any offline partition to resume an interrupted merge or discard interrupted staging.
@@ -52,27 +52,26 @@ Run privileged partition commands with `sudo target/release/partition-converter`
 sudo target/release/partition-converter status /dev/sdX1
 
 # 2. Validate geometry, alignment, and snapshot bounds without writing
-sudo target/release/partition-converter preflight /dev/sdX1 ext4 btrfs
+sudo target/release/partition-converter preflight /dev/sdX1 ext4 ntfs
 
 # 3. Stage, verify, and merge the conversion in place
-sudo target/release/partition-converter convert /dev/sdX1 ext4 btrfs --commit
+sudo target/release/partition-converter convert /dev/sdX1 ext4 ntfs --commit
 
 # 4. Resume an interrupted merge or discard incomplete staging
 sudo target/release/partition-converter recover /dev/sdX1
 ```
 
+### Data-loss disclaimer
+
+I take no responsibility for data loss, corruption, or recovery costs.
+
 ### Conversion Routes & Metadata Rules
 
-All six directions between `ext4`, `ntfs`, and `btrfs` are supported:
+- NTFS destinations refuse layouts that would move file data or rename entries, and refuse symlinks and special files. `--allow-lossy-metadata` permits replacing Linux ownership and permissions.
+- NTFS imports require `--allow-lossy-metadata`. An explicit `--ntfs-user-map` can project supported Windows permissions into Linux ACLs while preserving the original security descriptors. Resident file data and alternate streams that would have to move are refused.
+- Btrfs destinations disable small-file inlining and refuse files in Btrfs's reserved disk areas. Btrfs exports refuse encoded, inline, or shared extents that the destination cannot reference directly.
 
-| Source | Destination | Required Flags / Constraints |
-| :--- | :--- | :--- |
-| `ext4` | `btrfs` | Native conversion; requires at least 112 MiB filesystem space and compatible ext4 features |
-| `ext4` | `ntfs` | Blocks exports that would rename files or omit symlinks / special files |
-| `btrfs` | `ext4` | Single-device Btrfs without subvolumes/snapshots or a pending tree log |
-| `btrfs` | `ntfs` | Single-device Btrfs; blocks exports that would rename files or omit symlinks / special files |
-| `ntfs` | `ext4` | Requires `--allow-lossy-metadata` (replaces Windows ownership and ACLs); rejects NTFS ADS |
-| `ntfs` | `btrfs` | Requires `--allow-lossy-metadata` (replaces Windows ownership, ACLs, creation and inode change times); rejects NTFS ADS |
+Before any route authorizes a merge, fsconverter audits the persisted recovery snapshot for writes to file-data blocks. Recovery still needs space for metadata changes and the journal at the partition tail.
 
 > [!NOTE]
 > The GPT partition type GUID is preserved as configured. Windows automatic drive-letter assignment may require a Microsoft Basic Data partition type.

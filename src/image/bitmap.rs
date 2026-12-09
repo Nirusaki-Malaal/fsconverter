@@ -65,6 +65,37 @@ impl BitSet {
         self.words.iter().map(|w| w.count_ones() as u64).sum()
     }
 
+    pub(crate) fn intersect_with(&mut self, other: &Self) {
+        for (index, word) in self.words.iter_mut().enumerate() {
+            *word &= other.words.get(index).copied().unwrap_or(0);
+        }
+    }
+
+    pub(crate) fn set_ranges(&self) -> impl Iterator<Item = std::ops::Range<u64>> + '_ {
+        let mut cursor = 0;
+        std::iter::from_fn(move || {
+            while cursor < self.len && !self.get(cursor) {
+                if cursor % 64 == 0 && self.words[(cursor / 64) as usize] == 0 {
+                    cursor += 64;
+                } else {
+                    cursor += 1;
+                }
+            }
+            if cursor >= self.len {
+                return None;
+            }
+            let start = cursor;
+            while cursor < self.len && self.get(cursor) {
+                if cursor % 64 == 0 && self.words[(cursor / 64) as usize] == u64::MAX {
+                    cursor += 64;
+                } else {
+                    cursor += 1;
+                }
+            }
+            Some(start..cursor.min(self.len))
+        })
+    }
+
     /// Find a single contiguous run of `needed` set bits, starting search at `hint`.
     pub fn alloc_contiguous(&mut self, needed: u64, hint: u64) -> Option<u64> {
         if needed == 0 || needed > self.len {

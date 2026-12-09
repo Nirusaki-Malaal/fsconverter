@@ -66,7 +66,11 @@ pub fn check_ext4_flags(source: &Path) -> io::Result<()> {
     })
 }
 
-pub fn check_btrfs_flags(source: &Path, to_ntfs: bool) -> io::Result<()> {
+pub fn check_btrfs_flags(
+    source: &Path,
+    to_ntfs: bool,
+    allow_permissions_loss: bool,
+) -> io::Result<()> {
     let mut seen = HashSet::new();
     let mut plan = ExportPlan::default();
     visit_flags(source, |path, metadata, flags| {
@@ -107,7 +111,7 @@ pub fn check_btrfs_flags(source: &Path, to_ntfs: bool) -> io::Result<()> {
         }
         Ok(())
     })?;
-    plan.check_metadata(io::ErrorKind::InvalidInput)
+    plan.check_metadata(allow_permissions_loss, io::ErrorKind::InvalidInput)
 }
 
 fn has_exported_xattrs(path: &Path) -> io::Result<bool> {
