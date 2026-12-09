@@ -1,9 +1,28 @@
 # fsconverter
 
-Convert offline Linux GPT data partitions between **ext4**, **NTFS**, and **Btrfs**. All six directions reuse the original file-data blocks on supported layouts. The converter builds new filesystem metadata, verifies the staged result, and refuses conversions that would require moving file data.
+Convert offline Linux GPT data partitions between **ext4**, **NTFS**, and **Btrfs** using **in-place, no-copy algorithms**. All six directions reuse the original file-data blocks on supported layouts. The converter builds new filesystem metadata, verifies the staged result, and refuses conversions that would require moving file data.
 
 > [!IMPORTANT]
-> The current converter needs reserved space between the filesystem and the end of the same partition. This space holds the changed metadata blocks, the snapshot index, and a 16 KiB recovery journal. Free space inside the filesystem cannot be used by the current recovery path. Recovery using free blocks inside the filesystem is under development.
+> The current converter needs reserved space between the filesystem and the end of the same partition. This space holds the changed metadata blocks, the snapshot index, and a 16 KiB recovery journal. The new metadata backup mechanism that uses free blocks inside the filesystem is **unfinished and locked out**.
+
+## No-copy conversion status
+
+| Route | Implementation |
+| --- | --- |
+| ext4 → NTFS | Builds NTFS metadata referencing the original file extents |
+| ext4 → Btrfs | Uses native conversion with file inlining disabled and verifies disk locations |
+| NTFS → ext4 | Builds ext4 metadata referencing the original NTFS file extents |
+| NTFS → Btrfs | Binds the original extents into ext4 metadata, then converts that metadata to Btrfs |
+| Btrfs → ext4 | Resolves Btrfs logical extents to physical blocks and binds them into ext4 metadata |
+| Btrfs → NTFS | Binds the original extents into ext4 metadata, then generates NTFS metadata |
+
+The former file-copy conversion pipelines and unsafe shrink workflow have been removed. Verification reads file contents and checksums. Metadata construction still writes directory entries, allocation maps, attributes, and recovery records.
+
+## Metadata backup status
+
+**Unfinished and locked out.** The experimental backup backend can select blocks free in both filesystem layouts and test checksummed metadata replay. It is compiled only for unit tests and is unavailable to the CLI, GUI, and production library builds.
+
+The existing partition-tail snapshot and journal remain the active recovery mechanism. Interrupted staging can be discarded, and interrupted publication can resume. Recovery storage depends on the changed metadata and its index. A fixed 100 MB allocation is insufficient for some volumes.
 
 ## Prerequisites
 

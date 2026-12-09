@@ -6,8 +6,12 @@ pub mod checks;
 pub mod file_blocks;
 pub mod inode_pairs;
 pub mod io;
-pub mod metadata_replay;
-pub mod metadata_store;
+// The internal-free-space backup backend is unfinished and locked out of
+// production builds. Its implementation remains available to unit tests.
+#[cfg(test)]
+mod metadata_replay;
+#[cfg(test)]
+mod metadata_store;
 pub mod partition_conversion;
 pub mod partition_journal;
 pub mod partition_preflight;

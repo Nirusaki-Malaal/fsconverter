@@ -5,7 +5,6 @@ use std::io;
 use std::os::unix::fs::FileExt;
 
 use super::bitmap::BitSet;
-use super::metadata_replay::Change;
 use super::partition_journal::CHUNK;
 
 const ENTRY_BYTES: usize = 16;
@@ -17,16 +16,6 @@ pub(super) fn verify(
     store_chunks: u64,
     payload: &BitSet,
     expected_changes: u64,
-) -> io::Result<()> {
-    inspect(store, store_chunks, payload, expected_changes, |_| {})
-}
-
-pub(super) fn inspect(
-    store: &File,
-    store_chunks: u64,
-    payload: &BitSet,
-    expected_changes: u64,
-    mut record: impl FnMut(Change),
 ) -> io::Result<()> {
     let mut header = [0; HEADER.len()];
     store.read_exact_at(&mut header, 0)?;
@@ -66,7 +55,6 @@ pub(super) fn inspect(
             }
             source_seen.set(origin);
             store_seen.set(staged);
-            record(Change { destination_block: origin, image_block: staged });
             count += 1;
         }
     }
