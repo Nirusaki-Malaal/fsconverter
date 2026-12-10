@@ -6,12 +6,11 @@ pub mod checks;
 pub mod file_blocks;
 pub mod inode_pairs;
 pub mod io;
-// The internal-free-space backup backend is unfinished and locked out of
-// production builds. Its implementation remains available to unit tests.
-#[cfg(test)]
-mod metadata_replay;
-#[cfg(test)]
-mod metadata_store;
+// Internal-free-space backup backend: redo records live in blocks that are
+// free in both layouts, so staging does not need a contiguous partition tail.
+pub(crate) mod free_block_backend;
+pub(crate) mod metadata_replay;
+pub(crate) mod metadata_store;
 pub mod partition_conversion;
 pub mod partition_journal;
 pub mod partition_preflight;

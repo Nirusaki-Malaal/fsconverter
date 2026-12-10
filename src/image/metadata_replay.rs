@@ -136,6 +136,14 @@ pub fn prepare(disk: &File, geometry: Geometry, source: MetadataSource<'_>) -> i
     open(disk, geometry)?.ok_or_else(|| invalid("metadata replay locator did not persist"))
 }
 
+/// Discard staging by dropping the locator. The redo records remain in blocks
+/// that are free in both layouts and are never dereferenced without it.
+pub fn discard(disk: &File, geometry: Geometry) -> io::Result<()> {
+    check_geometry(geometry)?;
+    disk.write_all_at(&[0; BLOCK], byte_offset(geometry.anchor_block)?)?;
+    disk.sync_all()
+}
+
 /// Load the on-disk locator without assuming either filesystem is readable.
 pub fn open(disk: &File, geometry: Geometry) -> io::Result<Option<Ready>> {
     check_geometry(geometry)?;

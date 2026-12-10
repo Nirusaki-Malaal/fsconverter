@@ -229,7 +229,7 @@ fn check_btrfs_partition(partition: &Partition) -> io::Result<Layout> {
 }
 
 fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
-    let bounded = ntfs_checked_bytes(partition)?
+    let bounded = ntfs_checked_bytes(partition, true)?
         .checked_next_multiple_of(CHUNK)
         .ok_or_else(|| {
             io::Error::new(
@@ -246,7 +246,60 @@ fn check_ntfs_partition(partition: &Partition) -> io::Result<Layout> {
     Layout::new(partition.bytes, bounded)
 }
 
-pub(super) fn ntfs_checked_bytes(partition: &Partition) -> io::Result<u64> {
+/// Free-block staging only needs the journal (four blocks) plus one locator
+/// block, so a much smaller tail suffices. The tail still has to be outside
+/// the filesystem and aligned.
+fn check_ntfs_free_block(partition: &Partition) -> io::Result<Layout> {
+    let bounded = ntfs_checked_bytes(partition, false)?
+        .checked_next_multiple_of(CHUNK)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid aligned NTFS volume size",
+            )
+        })?;
+    if partition.bytes.saturating_sub(bounded) < JOURNAL_BYTES + 2 * CHUNK {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "NTFS leaves no usable journal and locator space in the partition tail",
+        ));
+    }
+    Layout::new(partition.bytes, bounded)
+}
+
+/// Preflight for the free-block backend. Only NTFS to ext4 is supported, and
+/// the stale copy of the old boot sector in the released tail is expected, so
+/// the partition-end conflict check is deliberately skipped.
+pub fn check_free_block(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    expected_uuid: Option<&str>,
+) -> io::Result<Layout> {
+    let partition = Partition::open(path)?;
+    partition.verify_uuid(expected_uuid)?;
+    check_free_block_partition(&partition, source, destination)
+}
+
+pub(super) fn check_free_block_partition(
+    partition: &Partition,
+    source: Filesystem,
+    destination: Filesystem,
+) -> io::Result<Layout> {
+    if Route::between(source, destination)? != Route::NtfsToExt4 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--free-block currently supports only NTFS to ext4",
+        ));
+    }
+    check_available(partition, source)?;
+    check_ntfs_free_block(partition)
+}
+
+pub(super) fn ntfs_checked_bytes(
+    partition: &Partition,
+    require_free_tail: bool,
+) -> io::Result<u64> {
     partition.ntfs_start_sector()?;
     let mut primary = [0; NTFS_SECTOR as usize];
     partition.file.read_exact_at(&mut primary, 0)?;
@@ -261,17 +314,36 @@ pub(super) fn ntfs_checked_bytes(partition: &Partition) -> io::Result<u64> {
     partition
         .file
         .read_exact_at(&mut backup, bytes - NTFS_SECTOR)?;
-    let valid_inner = backup == primary;
-    partition
-        .file
-        .read_exact_at(&mut backup, partition.bytes - NTFS_SECTOR)?;
-    if is_ntfs_boot_record(&backup) && backup != primary {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "conflicting NTFS boot record at the end of the partition",
-        ));
+    let mut valid_inner = backup == primary;
+    // `ntfsresize` can record a sector count that stops one cluster before the
+    // real end; the alternate boot sector then sits at the rounded-up end.
+    if !valid_inner && bytes % CHUNK != 0 {
+        let rounded = bytes.next_multiple_of(CHUNK);
+        if rounded <= partition.bytes {
+            partition
+                .file
+                .read_exact_at(&mut backup, rounded - NTFS_SECTOR)?;
+            valid_inner = backup == primary;
+        }
     }
-    if !valid_inner && backup != primary {
+    if require_free_tail {
+        // The reserved tail must not still hold a live alternate boot sector.
+        partition
+            .file
+            .read_exact_at(&mut backup, partition.bytes - NTFS_SECTOR)?;
+        if is_ntfs_boot_record(&backup) && backup != primary {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting NTFS boot record at the end of the partition",
+            ));
+        }
+        if !valid_inner && backup != primary {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NTFS boot records do not have a matching alternate copy",
+            ));
+        }
+    } else if !valid_inner {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "NTFS boot records do not have a matching alternate copy",

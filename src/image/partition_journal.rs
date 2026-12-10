@@ -49,6 +49,16 @@ impl Layout {
     pub fn snapshot_range(&self) -> std::ops::Range<u64> {
         self.filesystem_bytes..self.partition_bytes - JOURNAL_BYTES
     }
+
+    /// Size of the filesystem that is being converted (excludes the tail).
+    pub fn filesystem_bytes(&self) -> u64 {
+        self.filesystem_bytes
+    }
+
+    /// Total device size including the recovery tail.
+    pub fn partition_bytes(&self) -> u64 {
+        self.partition_bytes
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

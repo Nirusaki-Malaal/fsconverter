@@ -3,13 +3,15 @@
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::adapters::{ext4, ntfs, Filesystem};
 use crate::engine::btrfs::mount::DeviceMount;
 use crate::filesystems::ext4::BLOCK_SIZE;
+use crate::image::bitmap::BitSet;
 use crate::image::checks::{ntfs_volume_bytes, probe_ntfs_shutdown, read_label, NTFS_SECTOR};
 use crate::image::file_blocks::SourceBlocks;
+use crate::image::metadata_replay::Change;
 
 pub(crate) fn stage(
     source: &Path,
@@ -146,4 +148,87 @@ fn check_ntfs_snapshot(
     target.sync_all()?;
     Filesystem::Ntfs.check(snapshot)?;
     target.write_all_at(&[0; NTFS_SECTOR as usize], backup)
+}
+
+/// A full-size sparse ext4 metadata image plus the exact block changes needed
+/// to publish it. File payload is never copied: extents keep their disk
+/// locations and only metadata blocks are recorded for replay.
+pub(crate) struct StagedTemplate {
+    pub _scratch: tempfile::TempDir,
+    pub path: PathBuf,
+    pub size: u64,
+    pub payload: BitSet,
+    pub source_free: BitSet,
+    pub destination_free: BitSet,
+    pub changes: Vec<Change>,
+}
+
+/// Build the metadata image for a free-block (redo) conversion. Unlike the
+/// snapshot path this never writes to the source; callers stage the returned
+/// change list through `metadata_replay`.
+pub(crate) fn build_template(
+    mount_source: &Path,
+    read_source: &Path,
+    final_ext4: bool,
+) -> io::Result<StagedTemplate> {
+    if crate::engine::mixed::enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "free-block staging does not support resident or alternate-stream rewriting yet",
+        ));
+    }
+    probe_ntfs_shutdown(mount_source)?;
+    let label = read_label(mount_source)?;
+    Filesystem::Ext4.validate_label(&label)?;
+    // The read-only mount claims its device, so metadata is read through a
+    // separate linear view of the same partition.
+    let import = ntfs::open_checked_import(mount_source, Filesystem::Ext4, None)?;
+    let root = import.mount.path();
+    let mut blocks = ntfs::block_locations::read_tree_blocks_inner(read_source, root, false)?;
+    let streams = ntfs::streams::Plan::read(read_source, root, &mut blocks)?;
+    let source_free = ntfs::block_locations::read_free_clusters(read_source)?;
+    if streams.store.is_some() || !streams.streams.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "free-block staging does not support alternate data streams yet",
+        ));
+    }
+    if blocks.payload.len() == 0 || source_free.len() != blocks.payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTFS free map and file payload disagree",
+        ));
+    }
+    let size = blocks.payload.len() * BLOCK_SIZE;
+    let scratch = tempfile::Builder::new()
+        .prefix("fsconverter-freeblock-")
+        .tempdir()?;
+    let path = scratch.path().join("ext4");
+    ext4::extent_writer::build_with_streams(
+        root, &blocks, &path, size, &label, false, final_ext4, &streams,
+    )?;
+    let template = File::open(&path)?;
+    let scan = ext4::open(&template, size)?.scan()?;
+    let destination_free = scan.ext4_free_map;
+    let total = blocks.payload.len();
+    let mut changes = Vec::new();
+    for block in 0..total {
+        // Matches extent_writer::stage_metadata: block zero plus every block
+        // that the destination owns and the source does not hold as payload.
+        if block == 0 || (!destination_free.get(block) && !blocks.payload.get(block)) {
+            changes.push(Change {
+                destination_block: block,
+                image_block: block,
+            });
+        }
+    }
+    Ok(StagedTemplate {
+        _scratch: scratch,
+        path,
+        size,
+        payload: blocks.payload,
+        source_free,
+        destination_free,
+        changes,
+    })
 }

@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use crate::adapters::{Filesystem, Route};
 use crate::engine::ext4_to_ntfs as ntfs_engine;
@@ -12,6 +13,8 @@ use crate::engine::progress::{report, Stage};
 
 use super::block::Partition;
 use super::checks::{is_ntfs_boot_record, NTFS_SECTOR};
+use super::free_block_backend::{self, ReplayBackend};
+use super::io::capture;
 use super::partition_journal::{Journal, Recovery, Transaction};
 use super::partition_preflight::{check_partition, protected_ext4_payload};
 use super::partition_snapshot::DeviceSnapshot;
@@ -174,6 +177,80 @@ pub(super) fn convert_open_partition(
     backend.close()
 }
 
+/// Stage NTFS to ext4 as redo records in blocks free in both layouts. This
+/// avoids the contiguous snapshot tail; only a small journal/anchor tail is
+/// needed. File payload keeps its original disk locations.
+pub fn convert_free_block(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    allow_metadata_loss: bool,
+) -> io::Result<()> {
+    let route = Route::between(source, destination)?;
+    if route != Route::NtfsToExt4 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--free-block currently supports only NTFS to ext4",
+        ));
+    }
+    if crate::engine::mixed::enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--free-block does not support --allow-data-rewrite yet",
+        ));
+    }
+    validate_consent(route, allow_metadata_loss)?;
+
+    let partition = Partition::open(path)?;
+    let layout =
+        super::partition_preflight::check_free_block_partition(&partition, source, destination)?;
+    let mut operation_id = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut operation_id)?;
+    let tx = Transaction {
+        layout,
+        operation_id,
+        partition_id: partition.id,
+        source,
+        destination,
+    };
+    report(Stage::Prepare);
+    let partition = partition.into_writable()?;
+    // A completed free-block conversion may leave its locator behind if the
+    // journal was committed but retirement was interrupted. The journal above
+    // proved nothing is pending, so the stale locator can be dropped.
+    if free_block_backend::has_anchor(&partition)? {
+        free_block_backend::clear_anchor(&partition)?;
+    }
+    let verify_file = partition.file.try_clone()?;
+    let mut backend = ReplayBackend::claim(
+        &partition,
+        path.to_path_buf(),
+        tx,
+        |mount: &Path, read: &Path| crate::engine::ntfs_to_ext4::build_template(mount, read, true),
+        move |bounded: &Path| verify_free_block(&verify_file, tx, bounded),
+    )?;
+    let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
+    partition_transaction::convert(&journal, &mut backend, tx)
+}
+
+fn verify_free_block(file: &File, tx: Transaction, bounded: &Path) -> io::Result<()> {
+    let raw = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+    let raw = Path::new(&raw);
+    // Reads through the raw device and its aliases are cached separately.
+    capture(
+        Command::new("blockdev")
+            .args(["--flushbufs", "/proc/self/fd/0"])
+            .stdin(Stdio::from(file.try_clone()?)),
+    )?;
+    if Filesystem::detect(raw)? != tx.destination {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "raw partition does not contain the expected destination",
+        ));
+    }
+    tx.destination.check(bounded)
+}
+
 /// Validate the mapping syntax and consent without touching a partition.
 pub fn check_ntfs_mapping(
     source: Filesystem,
@@ -250,6 +327,18 @@ pub fn recover_identified(path: &Path, expected_uuid: Option<&str>) -> io::Resul
     Route::between(tx.source, tx.destination)?;
 
     let partition = partition.into_writable()?;
+    if free_block_backend::has_anchor(&partition)? {
+        let verify_file = partition.file.try_clone()?;
+        let mut backend = ReplayBackend::claim(
+            &partition,
+            path.to_path_buf(),
+            tx,
+            |_: &Path, _: &Path| Err(io::Error::other("recovery cannot stage a new conversion")),
+            move |bounded: &Path| verify_free_block(&verify_file, tx, bounded),
+        )?;
+        let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
+        return partition_transaction::recover(&journal, &mut backend);
+    }
     let mut backend = DeviceSnapshot::claim(
         &partition.file,
         tx,

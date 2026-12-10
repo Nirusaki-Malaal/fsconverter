@@ -341,6 +341,38 @@ impl Drop for Mapping {
     }
 }
 
+/// Linear device-mapper views of the same partition. Free-block staging mounts
+/// one while reading NTFS metadata through the other, so `ntfsinfo` never
+/// contends with the read-only NTFS mount or the writable replay handle.
+pub(super) struct SourceView {
+    mount: Mapping,
+    read: Mapping,
+}
+
+impl SourceView {
+    pub(super) fn open(name: String, file: &File, bytes: u64) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_block_device() || bytes == 0 || bytes % SECTOR != 0 {
+            return Err(invalid("source view requires an aligned block partition"));
+        }
+        let id = device_number(metadata.rdev());
+        let table = format!("0 {} linear {id} 0", bytes / SECTOR);
+        // The mount view is writable only so `ntfs-3g.probe --readwrite` can
+        // accept it; the mount itself is always read-only.
+        let mount = Mapping::create(format!("{name}-mount-view"), &table)?;
+        let read = Mapping::create_readonly(format!("{name}-read-view"), &table)?;
+        Ok(Self { mount, read })
+    }
+
+    pub(super) fn mount_path(&self) -> &Path {
+        self.mount.path()
+    }
+
+    pub(super) fn read_path(&self) -> &Path {
+        self.read.path()
+    }
+}
+
 fn mapping_device(mapping: &Mapping) -> io::Result<String> {
     let metadata = mapping.path().metadata()?;
     if !metadata.file_type().is_block_device() {

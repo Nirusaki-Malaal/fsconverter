@@ -10,8 +10,8 @@ use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
 
 const USAGE: &str = "Usage:
   partition-converter status GPT_PARTITION
-  partition-converter preflight GPT_PARTITION SOURCE DESTINATION [--allow-lossy-metadata] [--ntfs-user-map FILE] [--allow-data-rewrite]
-  partition-converter convert GPT_PARTITION SOURCE DESTINATION --commit [--allow-lossy-metadata] [--ntfs-user-map FILE] [--allow-data-rewrite]
+  partition-converter preflight GPT_PARTITION SOURCE DESTINATION [--allow-lossy-metadata] [--ntfs-user-map FILE] [--allow-data-rewrite] [--free-block]
+  partition-converter convert GPT_PARTITION SOURCE DESTINATION --commit [--allow-lossy-metadata] [--ntfs-user-map FILE] [--allow-data-rewrite] [--free-block]
   partition-converter recover GPT_PARTITION
 
 Filesystems: ext4, ntfs, btrfs
@@ -20,6 +20,7 @@ Conversion requires an offline GPT partition with room for metadata recovery.
 --allow-lossy-metadata permits the route's documented permission and metadata replacements.
 --allow-data-rewrite enables resident NTFS files and reversible alternate-stream translation.
 Nonresident stream blocks are reused. Resident values require free clusters.
+--free-block stages NTFS to ext4 as redo records in blocks free in both layouts.
 Other unsupported layouts are refused. Rewriting is disabled by default.";
 
 fn usage() -> io::Error {
@@ -30,11 +31,12 @@ fn filesystem(value: &OsStr) -> io::Result<Filesystem> {
     value.to_str().ok_or_else(usage)?.parse()
 }
 
-fn options(mut flags: &[OsString]) -> io::Result<(bool, Option<&Path>, bool, bool)> {
+fn options(mut flags: &[OsString]) -> io::Result<(bool, Option<&Path>, bool, bool, bool)> {
     let mut allow_loss = false;
     let mut ntfs_map = None;
     let mut allow_shrink = false;
     let mut rewrite = false;
+    let mut free_block = false;
     while !flags.is_empty() {
         match flags {
             [flag, rest @ ..] if flag == "--allow-lossy-metadata" && !allow_loss => {
@@ -53,10 +55,14 @@ fn options(mut flags: &[OsString]) -> io::Result<(bool, Option<&Path>, bool, boo
                 rewrite = true;
                 flags = rest;
             }
+            [flag, rest @ ..] if flag == "--free-block" && !free_block => {
+                free_block = true;
+                flags = rest;
+            }
             _ => return Err(usage()),
         }
     }
-    Ok((allow_loss, ntfs_map, allow_shrink, rewrite))
+    Ok((allow_loss, ntfs_map, allow_shrink, rewrite, free_block))
 }
 
 fn run() -> io::Result<()> {
@@ -82,10 +88,32 @@ fn run() -> io::Result<()> {
             print_preflight(layout);
         }
         [action, path, source, destination, flags @ ..] if action == "preflight" => {
-            let (allow_loss, mapping, allow_shrink, rewrite) = options(flags)?;
+            let (allow_loss, mapping, allow_shrink, rewrite, free_block) = options(flags)?;
             let source = filesystem(source)?;
             let destination = filesystem(destination)?;
             refuse_retired_mode(allow_shrink, source, destination)?;
+            if free_block {
+                if mapping.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "--free-block does not support --ntfs-user-map yet",
+                    ));
+                }
+                if rewrite {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "--free-block does not support --allow-data-rewrite yet",
+                    ));
+                }
+                let layout = partition_preflight::check_free_block(
+                    Path::new(path),
+                    source,
+                    destination,
+                    None,
+                )?;
+                print_preflight(layout);
+                return Ok(());
+            }
             if let Some(path) = mapping {
                 partition_conversion::check_ntfs_mapping(source, destination, allow_loss, path)?;
             }
@@ -101,20 +129,37 @@ fn run() -> io::Result<()> {
         [action, path, source, destination, commit, flags @ ..]
             if action == "convert" && commit == "--commit" =>
         {
-            let (allow_loss, mapping, allow_shrink, rewrite) = options(flags)?;
+            let (allow_loss, mapping, allow_shrink, rewrite, free_block) = options(flags)?;
             let source = filesystem(source)?;
             let destination = filesystem(destination)?;
             refuse_retired_mode(allow_shrink, source, destination)?;
-            ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
-                partition_conversion::convert_with_ntfs_mapping(
-                    Path::new(path),
-                    source,
-                    destination,
-                    allow_loss,
-                    None,
-                    mapping,
-                )
-            })?;
+            if free_block {
+                if mapping.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "--free-block does not support --ntfs-user-map yet",
+                    ));
+                }
+                ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
+                    partition_conversion::convert_free_block(
+                        Path::new(path),
+                        source,
+                        destination,
+                        allow_loss,
+                    )
+                })?;
+            } else {
+                ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
+                    partition_conversion::convert_with_ntfs_mapping(
+                        Path::new(path),
+                        source,
+                        destination,
+                        allow_loss,
+                        None,
+                        mapping,
+                    )
+                })?;
+            }
             println!(
                 "Converted {} from {source} to {destination}.",
                 Path::new(path).display()

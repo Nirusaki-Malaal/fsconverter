@@ -3,7 +3,7 @@
 Convert offline Linux GPT data partitions between **ext4**, **NTFS**, and **Btrfs** using **in-place, no-copy algorithms**. All six directions reuse the original file-data blocks on supported layouts. The converter builds new filesystem metadata, verifies the staged result, and by default refuses conversions that would require moving file data. Optional mixed mode selectively rewrites supported incompatible representations.
 
 > [!IMPORTANT]
-> The current converter needs reserved space between the filesystem and the end of the same partition. This space holds the changed metadata blocks, the snapshot index, and a 16 KiB recovery journal. The new metadata backup mechanism that uses free blocks inside the filesystem is **unfinished and locked out**.
+> Two recovery backends are available. The default reserves space between the filesystem and the end of the partition for the changed metadata blocks, the snapshot index, and a 16 KiB recovery journal. For NTFS → ext4 on a nearly full partition, `--free-block` stores checksummed metadata redo records in blocks that are free in both layouts, so the tail only needs room for the journal and a one-block locator (about 28 KiB minimum; 1 MiB recommended).
 
 ## No-copy conversion status
 
@@ -28,9 +28,11 @@ Alternate streams, encoded/compressed data, shared Btrfs extents and other unsup
 
 ## Metadata backup status
 
-**Unfinished and locked out.** The experimental backup backend can select blocks free in both filesystem layouts and test checksummed metadata replay. It is compiled only for unit tests and is unavailable to the CLI, GUI, and production library builds.
+The free-block backend is available for **NTFS → ext4** via `--free-block`. It selects blocks free in both layouts, writes checksummed redo records for the staged ext4 metadata, and publishes a locator in the reserved tail. Publication replays every record only after validating the whole index, then verifies the destination and retires the locator. Interrupted staging is discarded, and interrupted publication is replayed forward.
 
-The existing partition-tail snapshot and journal remain the active recovery mechanism. Interrupted staging can be discarded, and interrupted publication can resume. Recovery storage depends on changed blocks and their index, including newly materialized data in mixed mode. A fixed 100 MB allocation is insufficient for some volumes.
+The default partition-tail snapshot remains available for every route and is still required when either filesystem leaves no common free space. Mixed mode (`--allow-data-rewrite`) and alternate NTFS streams are not yet supported with `--free-block`.
+
+The tail journal is still written at the end of the partition. With `--free-block`, the filesystem ends before the journal, so only that small tail has to be reserved. The redo store size equals the changed metadata size; the source and destination must therefore share at least that many free 4 KiB blocks, and the layout is bounded by the locator's run list (at most 251 runs).
 
 ## Prerequisites
 
@@ -87,6 +89,15 @@ sudo target/release/partition-converter convert /dev/sdX1 ext4 ntfs --commit
 # 4. Resume an interrupted merge or discard incomplete staging
 sudo target/release/partition-converter recover /dev/sdX1
 ```
+
+For NTFS → ext4 on a partition with almost no tail space, use the free-block backend for both preflight and conversion:
+
+```sh
+sudo target/release/partition-converter preflight /dev/sdX1 ntfs ext4 --allow-lossy-metadata --free-block
+sudo target/release/partition-converter convert /dev/sdX1 ntfs ext4 --commit --allow-lossy-metadata --free-block
+```
+
+`--free-block` requires the NTFS volume to end before the partition end, leaving room for the 16 KiB journal and the locator (about 28 KiB minimum, 1 MiB recommended). Shrink the NTFS volume by that amount first, for example with `ntfsresize --size`. A clean shutdown after resizing clears the volume's scheduled-check flag.
 
 For NTFS → ext4 with an explicit NTFS-3G SID map, use the same flags for preflight and conversion:
 
@@ -165,6 +176,15 @@ The converter leaves the GPT table intact and divides the partition into three c
 +----------------------------------+----------------------+-------------------------+
 ```
 
+With `--free-block`, the middle region is not used: the changed metadata is stored as redo records in blocks free in both layouts, and one locator block sits immediately before the journal:
+
+```text
++----------------------------------+---------+-------------------------+
+| Source / Destination Filesystem  | Locator | Tail Journal (16 KiB)   |
+| 0 .. filesystem_bytes            | 1 block | 4 x 4 KiB slots         |
++----------------------------------+---------+-------------------------+
+```
+
 - **Staging (`FSCJNL02` `STAGING`)**: Copy-on-write writes go exclusively to the snapshot store while the read-only source view remains untouched. If interrupted here, `recover` discards staging and the source filesystem stays intact.
 - **Publication (`FSCJNL02` `MERGING` → `COMPLETE`)**: Once the staged destination passes verification, the merge intent is flushed to the journal and `dm-snapshot-merge` commits blocks back into the origin range. If interrupted during merge, `recover` resumes forward until verification passes.
 
@@ -174,6 +194,6 @@ The converter leaves the GPT table intact and divides the partition into three c
 - `src/adapters/` & `src/metadata.rs`: Filesystem detection, label/timestamp/filename policies, and compatibility checks for ext4, NTFS, and Btrfs.
 - `src/engine/`: Conversion and verification pipelines (`btrfs`, `ext4_to_ntfs`, `ntfs_to_ext4`, and `progress` reporting).
 - `src/filesystems/`: Low-level filesystem readers, DOS attributes/timestamps, mount wrappers, and metadata helpers.
-- `src/image/`: Exclusive block device locking (`block.rs`), read-only preflight (`partition_preflight.rs`), Device Mapper snapshot transport (`partition_snapshot.rs`), tail journal (`partition_journal.rs`), and transaction state machine (`partition_transaction.rs`).
+- `src/image/`: Exclusive block device locking (`block.rs`), read-only preflight (`partition_preflight.rs`), Device Mapper snapshot transport (`partition_snapshot.rs`), free-block redo backend (`free_block_backend.rs`), metadata redo log and store selection (`metadata_replay.rs`, `metadata_store.rs`), tail journal (`partition_journal.rs`), and transaction state machine (`partition_transaction.rs`).
 - `gui/src/`: GPUI desktop frontend, `lsblk` partition discovery, and `pkexec` worker IPC.
 - `tests/`: Integration, fault-injection, snapshot, stress, and Windows verification scripts.
