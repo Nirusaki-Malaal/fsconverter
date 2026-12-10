@@ -30,7 +30,9 @@ Alternate streams, encoded/compressed data, shared Btrfs extents and other unsup
 
 The free-block backend is available for **NTFS → ext4** via `--free-block`. It selects blocks free in both layouts, writes checksummed redo records for the staged ext4 metadata, and publishes a locator in the reserved tail. Publication replays every record only after validating the whole index, then verifies the destination and retires the locator. Interrupted staging is discarded, and interrupted publication is replayed forward.
 
-The default partition-tail snapshot remains available for every route and is still required when either filesystem leaves no common free space. Mixed mode (`--allow-data-rewrite`) and alternate NTFS streams are not yet supported with `--free-block`.
+The default partition-tail snapshot remains available for every route and is still required when either filesystem leaves no common free space. With `--free-block`, `--allow-data-rewrite` materializes MFT-resident files through the same redo records; alternate NTFS data streams are not yet supported.
+
+The import accepts the `$LXUID`, `$LXGID`, `$LXMOD`, and `$LXDEV` extended attributes that ntfs-3g and WSL store on Linux-created files. These carry Linux ownership and mode rather than Windows application metadata, so they no longer block a conversion; native Windows application EAs are still refused.
 
 The tail journal is still written at the end of the partition. With `--free-block`, the filesystem ends before the journal, so only that small tail has to be reserved. The redo store size equals the changed metadata size; the source and destination must therefore share at least that many free 4 KiB blocks, and the layout is bounded by the locator's run list (at most 251 runs).
 
@@ -93,9 +95,11 @@ sudo target/release/partition-converter recover /dev/sdX1
 For NTFS → ext4 on a partition with almost no tail space, use the free-block backend for both preflight and conversion:
 
 ```sh
-sudo target/release/partition-converter preflight /dev/sdX1 ntfs ext4 --allow-lossy-metadata --free-block
-sudo target/release/partition-converter convert /dev/sdX1 ntfs ext4 --commit --allow-lossy-metadata --free-block
+sudo target/release/partition-converter preflight /dev/sdX1 ntfs ext4 --allow-lossy-metadata --allow-data-rewrite --free-block
+sudo target/release/partition-converter convert /dev/sdX1 ntfs ext4 --commit --allow-lossy-metadata --allow-data-rewrite --free-block
 ```
+
+`--allow-data-rewrite` is needed when the volume contains MFT-resident files, which a nearly full games volume usually does.
 
 `--free-block` requires the NTFS volume to end before the partition end, leaving room for the 16 KiB journal and the locator (about 28 KiB minimum, 1 MiB recommended). Shrink the NTFS volume by that amount first, for example with `ntfsresize --size`. A clean shutdown after resizing clears the volume's scheduled-check flag.
 
