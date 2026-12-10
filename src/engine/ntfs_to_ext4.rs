@@ -113,7 +113,12 @@ pub(crate) fn stage_with_streams(
         streams.verify(&target, converted.path())?;
         converted.close()?;
     }
-    ntfs::linux_metadata::restore_and_verify_with_store(root, &target, snapshot, streams.store.as_deref())?;
+    ntfs::linux_metadata::restore_and_verify_with_store(
+        root,
+        &target,
+        snapshot,
+        streams.store.as_deref(),
+    )?;
     Filesystem::Ext4.check_output_label(snapshot, &label)?;
     ext4::check(snapshot)?;
     // Newly allocated rewritten blocks belong to the staged filesystem. Only
@@ -200,6 +205,12 @@ pub(crate) fn build_template(
             "NTFS free map and file payload disagree",
         ));
     }
+    if (0..source_free.len()).any(|block| source_free.get(block) && blocks.payload.get(block)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTFS allocation bitmap marks a file block as free",
+        ));
+    }
     let size = blocks.payload.len() * BLOCK_SIZE;
     let scratch = tempfile::Builder::new()
         .prefix("fsconverter-freeblock-")
@@ -232,6 +243,13 @@ pub(crate) fn build_template(
         resident_file.read_exact_at(&mut buffer, block * BLOCK_SIZE)?;
         template.write_all_at(&buffer, block * BLOCK_SIZE)?;
     }
+    // Preserve timestamps and DOS attributes, and verify sizes and directory
+    // entries. Content comparison is impossible here because payload blocks are
+    // holes in the sparse template; the extents are checked structurally and by
+    // the loop test, and the destination check runs after replay.
+    crate::engine::verification::with_content_verification(false, || {
+        ntfs::linux_metadata::restore_and_verify_with_store(root, &template, &path, None)
+    })?;
     template.sync_all()?;
     let scan = ext4::open(&template, size)?.scan()?;
     let destination_free = scan.ext4_free_map;
