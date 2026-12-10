@@ -45,6 +45,17 @@ pub fn read_free_clusters(device: &Path) -> io::Result<BitSet> {
 /// Walk an already checked read-only NTFS mount and identify its source data.
 /// The caller must keep the device offline and retain the mount throughout.
 pub fn read_tree_blocks(device: &Path, root: &Path) -> io::Result<SourceBlocks> {
+    read_tree_blocks_inner(device, root, false)
+}
+
+// Mixed scanning leaves resident values as nonempty files without runs. The
+// engine must materialize these values before handing the map to an extent
+// writer. The public strict scanner never returns unresolved bindings.
+pub(crate) fn read_tree_blocks_inner(
+    device: &Path,
+    root: &Path,
+    rewrite_resident: bool,
+) -> io::Result<SourceBlocks> {
     let mut boot = [0; NTFS_SECTOR as usize];
     File::open(device)?.read_exact_at(&mut boot, 0)?;
     let bytes = ntfs_volume_bytes(&boot)?;
@@ -74,7 +85,7 @@ pub fn read_tree_blocks(device: &Path, root: &Path) -> io::Result<SourceBlocks> 
             if files.contains_key(&inode) {
                 continue;
             }
-            let blocks = read_file_blocks(device, inode, volume_clusters)
+            let blocks = read_file_blocks_inner(device, inode, volume_clusters, rewrite_resident)
                 .map_err(|err| io::Error::new(err.kind(), format!("{path:?}: {err}")))?;
             if blocks.bytes != metadata.len() {
                 return Err(invalid());
@@ -98,11 +109,23 @@ pub fn read_tree_blocks(device: &Path, root: &Path) -> io::Result<SourceBlocks> 
 /// Inspect the unnamed stream of a file on a clean, offline 4 KiB-cluster volume.
 /// Unsupported representations are refused instead of materializing data.
 pub fn read_file_blocks(device: &Path, inode: u64, volume_clusters: u64) -> io::Result<FileBlocks> {
+    read_file_blocks_inner(device, inode, volume_clusters, false)
+}
+
+fn read_file_blocks_inner(
+    device: &Path,
+    inode: u64,
+    volume_clusters: u64,
+    rewrite_resident: bool,
+) -> io::Result<FileBlocks> {
+    if rewrite_resident {
+        return super::data_attributes::read(device, inode, volume_clusters)?.remove("").ok_or_else(invalid);
+    }
     let inode = inode.to_string();
     let info = capture(Command::new("ntfsinfo").args(["-i", &inode]).arg(device))?;
     let report = std::str::from_utf8(&info.stdout).map_err(io::Error::other)?;
-    let (bytes, sparse) = stream_size(report)?;
-    if bytes == 0 {
+    let (bytes, sparse, resident) = stream_size(report, rewrite_resident)?;
+    if bytes == 0 || resident {
         return Ok(FileBlocks {
             bytes,
             runs: Vec::new(),
@@ -114,7 +137,7 @@ pub fn read_file_blocks(device: &Path, inode: u64, volume_clusters: u64) -> io::
     Ok(FileBlocks { bytes, runs })
 }
 
-fn stream_size(report: &str) -> io::Result<(u64, bool)> {
+fn stream_size(report: &str, rewrite_resident: bool) -> io::Result<(u64, bool, bool)> {
     let mut attrs = report
         .split("\nDumping attribute ")
         .skip(1)
@@ -141,7 +164,7 @@ fn stream_size(report: &str) -> io::Result<(u64, bool)> {
         .and_then(|text| text.parse::<u64>().ok())
         .ok_or_else(invalid)?;
     if bytes == 0 {
-        return Ok((0, false));
+        return Ok((0, false, false));
     }
     let flags = match field("Attribute flags:") {
         Some("0x0000") => false,
@@ -152,6 +175,9 @@ fn stream_size(report: &str) -> io::Result<(u64, bool)> {
             ))
         }
     };
+    if field("Resident:") == Some("Yes") && rewrite_resident && bytes <= 4096 && !flags {
+        return Ok((bytes, false, true));
+    }
     if field("Resident:") != Some("No") {
         return Err(unsupported(
             "NTFS resident file data would have to move out of the MFT",
@@ -162,7 +188,7 @@ fn stream_size(report: &str) -> io::Result<(u64, bool)> {
             "NTFS has uninitialized bytes that require a different layout",
         ));
     }
-    Ok((bytes, flags))
+    Ok((bytes, flags, false))
 }
 
 fn parse_runs(report: &str, needed: u64, volume: u64, sparse: bool) -> io::Result<Vec<DataRun>> {
@@ -246,6 +272,25 @@ mod tests {
     use super::*;
 
     const DATA: &str = "Dump: /file\n    0x80 - non-resident\n   VCN LCN Length\n    0 8704 1\n    1 -1 2\n    3 9120 1\n";
+
+    #[test]
+    fn mixed_mode_only_relaxes_plain_resident_data() {
+        let resident = "Header\nDumping attribute $DATA (0x80)\nResident: Yes\nAttribute flags: 0x0000\nData size: 12\n";
+        assert!(stream_size(resident, false).is_err());
+        assert_eq!(stream_size(resident, true).unwrap(), (12, false, true));
+        assert!(stream_size(&resident.replace("0x0000", "0x0001"), true).is_err());
+        assert!(stream_size(&resident.replace("Data size: 12", "Data size: 4097"), true).is_err());
+        assert!(stream_size(
+            &resident.replace("Data size:", "Attribute name: secret\nData size:"),
+            true
+        )
+        .is_err());
+        assert!(stream_size(
+            &format!("{resident}\nDumping attribute $DATA (0x80)\n"),
+            true
+        )
+        .is_err());
+    }
 
     #[test]
     fn validates_physical_ranges_and_sparse_holes() {

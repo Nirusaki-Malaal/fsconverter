@@ -119,6 +119,7 @@ fn has_exported_xattrs(path: &Path) -> io::Result<bool> {
         let bytes = name.as_encoded_bytes();
         bytes != b"btrfs.compression"
             && bytes != dos_attributes::XATTR.as_bytes()
+            && bytes != crate::metadata::streams::XATTR.as_bytes()
             && (!bytes.starts_with(b"system.")
                 || matches!(
                     bytes,

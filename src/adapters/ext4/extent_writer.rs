@@ -25,14 +25,30 @@ pub(crate) fn build(
     mapped: bool,
     journal: bool,
 ) -> io::Result<()> {
+    build_with_streams(root, source, path, bytes, label, mapped, journal, &crate::adapters::ntfs::streams::Plan::default())
+}
+
+pub(crate) fn build_with_streams(
+    root: &Path, source: &SourceBlocks, path: &Path, bytes: u64,
+    label: &str, mapped: bool, journal: bool,
+    streams: &crate::adapters::ntfs::streams::Plan,
+) -> io::Result<()> {
     let scaffold = tempfile::tempdir_in(path.parent().ok_or_else(invalid)?)?;
-    let entries = scaffold_tree(root, scaffold.path())?;
+    let entries = scaffold_tree(root, scaffold.path())? + streams.streams.len() as u64 + u64::from(streams.store.is_some());
+    streams.scaffold(scaffold.path())?;
     let image = format_compatible(path, scaffold.path(), source, bytes, label, entries, mapped)?;
     let reader = super::open(&image, bytes)?;
-    let bindings = inode_bindings(root, &reader, &source.files)?;
+    let mut bindings = inode_bindings(root, &reader, &source.files)?;
+    for stream in &streams.streams {
+        let mut inode = ROOT_INODE;
+        for part in &stream.relative {
+            inode = reader.directory_entries(inode)?.into_iter().find(|(name,_)|Some(name.as_str())==part.to_str()).ok_or_else(invalid)?.1;
+        }
+        if bindings.insert(inode,&stream.blocks).is_some() { return Err(invalid()); }
+    }
     let mut script =
         tempfile::NamedTempFile::new_in(scaffold.path().parent().ok_or_else(invalid)?)?;
-    for blocks in source.files.values() {
+    for blocks in source.files.values().chain(streams.streams.iter().map(|stream| &stream.blocks)) {
         for run in &blocks.runs {
             if let Some(disk) = run.disk_cluster {
                 writeln!(script, "setb {disk} {}", run.clusters)?;

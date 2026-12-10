@@ -15,6 +15,8 @@ pub struct Job {
     pub partition: Entry,
     pub target: Filesystem,
     pub allow_loss: bool,
+    pub verify_contents: bool,
+    pub allow_rewriting: bool,
     pub ntfs_mapping: Option<PathBuf>,
     pub commit: bool,
 }
@@ -34,6 +36,12 @@ impl Job {
             self.target.to_string().into(),
             if self.allow_loss { "yes" } else { "no" }.into(),
         ];
+        if !self.verify_contents {
+            args.push("--skip-content-verification".into());
+        }
+        if self.allow_rewriting {
+            args.push("--allow-data-rewrite".into());
+        }
         args.extend(self.ntfs_mapping.map(PathBuf::into_os_string));
         args
     }
@@ -81,19 +89,44 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                 Some("no") => false,
                 _ => return Err(invalid("Invalid metadata consent.")),
             };
+            let mut verify_contents = true;
+            let mut allow_rewriting = false;
+            let mut mapping = mapping;
+            while let [flag, rest @ ..] = mapping {
+                if flag == "--skip-content-verification" && verify_contents {
+                    verify_contents = false;
+                } else if flag == "--allow-data-rewrite" && !allow_rewriting {
+                    allow_rewriting = true;
+                } else if flag.to_string_lossy().starts_with("--") {
+                    return Err(invalid("Invalid or duplicate worker option."));
+                } else {
+                    break;
+                }
+                mapping = rest;
+            }
             let mapping = match mapping {
                 [] => None,
                 [path] => Some(Path::new(path)),
                 _ => return Err(invalid("Invalid mapping arguments.")),
             };
             if action == "convert" {
-                return partition_conversion::convert_with_ntfs_mapping(
-                    path,
-                    source,
-                    destination,
-                    allow_loss,
-                    Some(uuid),
-                    mapping,
+                if !verify_contents {
+                    println!("Full file-content verification disabled. Filesystem structure and file-block protection checks remain enabled.");
+                }
+                return ext4_to_ntfs::engine::verification::with_content_verification(
+                    verify_contents,
+                    || {
+                        ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || {
+                            partition_conversion::convert_with_ntfs_mapping(
+                                path,
+                                source,
+                                destination,
+                                allow_loss,
+                                Some(uuid),
+                                mapping,
+                            )
+                        })
+                    },
                 );
             }
             if let Some(mapping) = mapping {
@@ -104,13 +137,13 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                     allow_loss,
                 )?;
             }
-            let range = partition_preflight::inspect_with_consent(
+            let range = ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || partition_preflight::inspect_with_consent(
                 path,
                 source,
                 destination,
                 Some(uuid),
                 allow_loss,
-            )?
+            ))?
             .snapshot_range();
             println!("Snapshot range {}..{} bytes. The conversion will stage and verify the result before merging.", range.start, range.end);
             Ok(())

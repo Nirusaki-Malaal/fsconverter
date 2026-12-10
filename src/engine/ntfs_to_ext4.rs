@@ -17,19 +17,18 @@ pub(crate) fn stage(
     mapping: Option<&ntfs::permissions::Mapping>,
     final_ext4: bool,
 ) -> io::Result<SourceBlocks> {
-    stage_with_target_size(source, snapshot, mapping, final_ext4, None)
+    stage_with_streams(source, snapshot, mapping, final_ext4).map(|(blocks, _)| blocks)
 }
 
-pub(crate) fn stage_with_target_size(
+pub(crate) fn stage_with_streams(
     source: &Path,
     snapshot: &Path,
     mapping: Option<&ntfs::permissions::Mapping>,
     final_ext4: bool,
-    output_bytes: Option<u64>,
-) -> io::Result<SourceBlocks> {
+) -> io::Result<(SourceBlocks, ntfs::streams::Plan)> {
     let mut target = File::options().read(true).write(true).open(snapshot)?;
     let source_size = target.seek(SeekFrom::End(0))?;
-    let size = output_bytes.unwrap_or(source_size);
+    let size = source_size;
     probe_ntfs_shutdown(snapshot)?;
     let label = if final_ext4 {
         read_label(source)?
@@ -41,7 +40,12 @@ pub(crate) fn stage_with_target_size(
     let root = import.mount.path();
     // The read-only mount claims its device. Read the same unchanged NTFS
     // blocks through the distinct snapshot mapping before writing to it.
-    let blocks = ntfs::block_locations::read_tree_blocks(snapshot, root)?;
+    let mut blocks = ntfs::block_locations::read_tree_blocks_inner(
+        snapshot,
+        root,
+        crate::engine::mixed::enabled(),
+    )?;
+    let mut streams = ntfs::streams::Plan::read(snapshot, root, &mut blocks)?;
     let free = ntfs::block_locations::read_free_clusters(snapshot)?;
     if free.len() != blocks.payload.len()
         || (0..free.len()).any(|block| free.get(block) && blocks.payload.get(block))
@@ -62,11 +66,14 @@ pub(crate) fn stage_with_target_size(
         ));
     }
     check_ntfs_snapshot(source, snapshot, &target, &blocks)?;
+    let original_payload = blocks.payload.clone();
+    ntfs::resident::materialize(root, &target, &mut blocks, &free, size)?;
+    streams.materialize(&target, &mut blocks, &free, size)?;
     let scratch = tempfile::Builder::new()
         .prefix("fsconverter-ext4-metadata-")
         .tempdir()?;
     let template_path = scratch.path().join("ext4");
-    ext4::extent_writer::build(
+    ext4::extent_writer::build_with_streams(
         root,
         &blocks,
         &template_path,
@@ -74,6 +81,7 @@ pub(crate) fn stage_with_target_size(
         &label,
         mapping.is_some() && final_ext4,
         final_ext4,
+        &streams,
     )?;
     let template = File::open(&template_path)?;
     let scan = ext4::open(&template, size)?.scan()?;
@@ -97,10 +105,19 @@ pub(crate) fn stage_with_target_size(
         ntfs::permissions::restore_tree(root, converted.path())?;
         converted.close()?;
     }
-    ntfs::linux_metadata::restore_and_verify(root, &target, snapshot)?;
+    if streams.store.is_some() {
+        let mut converted = DeviceMount::open(snapshot, Filesystem::Ext4, true)?;
+        streams.tag(converted.path())?;
+        streams.verify(&target, converted.path())?;
+        converted.close()?;
+    }
+    ntfs::linux_metadata::restore_and_verify_with_store(root, &target, snapshot, streams.store.as_deref())?;
     Filesystem::Ext4.check_output_label(snapshot, &label)?;
     ext4::check(snapshot)?;
-    Ok(blocks)
+    // Newly allocated rewritten blocks belong to the staged filesystem. Only
+    // original nonresident payload must remain untouched by snapshot writes.
+    blocks.payload = original_payload;
+    Ok((blocks, streams))
 }
 
 fn check_ntfs_snapshot(

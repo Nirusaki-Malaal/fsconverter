@@ -14,15 +14,19 @@ pub(super) fn verify_ntfs(
     directories: &HashMap<u32, Vec<(String, u32)>>,
     timestamps: Option<&TimestampManifest>,
 ) -> io::Result<()> {
+    let stream_layout = crate::metadata::streams::Layout::scan(&reader.scan()?)?;
     let mut mount = ReadOnlyMount::open(image)?;
     let mut pending = vec![(mount.path().to_path_buf(), 2)];
     let mut links = InodePairs::default();
     let mut buffers = Box::new([[0; 65536]; 2]);
+    let mut stream_jobs = Vec::new();
     while let Some((path, inode)) = pending.pop() {
         let stat = path.symlink_metadata()?;
         if !links.record(u64::from(inode), stat.ino(), stat.is_dir(), &path)? {
             continue;
         }
+        check_stream_names(inode, &stream_layout, &path)?;
+        if stream_layout.streams.contains_key(&inode) { stream_jobs.push((inode, stat.ino())); }
         if let Some(expected) = timestamps.and_then(|times| times.get(&inode)) {
             let actual = ntfs_times::read(&path)?;
             let wanted = [
@@ -66,9 +70,14 @@ pub(super) fn verify_ntfs(
                     .map(|(name, inode)| (path.join(name), *inode)),
             );
         } else if stat.is_file() {
-            reader
-                .verify_regular_file(inode, stat.len(), &mut File::open(&path)?, &mut buffers)
-                .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))?;
+            reader.verify_regular_file_size(inode, stat.len())?;
+            if crate::engine::verification::content_enabled() {
+                reader
+                    .verify_regular_file(inode, stat.len(), &mut File::open(&path)?, &mut buffers)
+                    .map_err(|err| {
+                        io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+                    })?;
+            }
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -76,5 +85,44 @@ pub(super) fn verify_ntfs(
             ));
         }
     }
-    mount.close()
+    mount.close()?;
+    for (owner, ntfs_inode) in stream_jobs { verify_streams(reader,image,owner,ntfs_inode,&stream_layout)?; }
+    Ok(())
+}
+
+/// Restored named streams are always verified, even in fast mode.
+fn check_stream_names(owner_inode: u32, streams: &crate::metadata::streams::Layout, mount_path: &Path) -> io::Result<()> {
+    use std::collections::HashSet;
+    use crate::metadata::streams::invalid;
+    let expected = streams.streams.get(&owner_inode).map(Vec::as_slice).unwrap_or_default();
+    let expected_names: HashSet<_> = expected.iter().map(|(name,_)|String::from_utf16(name).map_err(|_|invalid())).collect::<io::Result<_>>()?;
+    let actual_names: HashSet<_> = crate::adapters::ntfs::streams::names(mount_path)?.map(|name|name.into_string().map(|name|name[5..].to_owned()).map_err(|_|invalid())).collect::<io::Result<_>>()?;
+    if expected_names != actual_names { return Err(invalid()); }
+    Ok(())
+}
+
+pub(super) fn verify_streams(
+    reader: &crate::ext4::Ext4Reader<'_>, image: &Path,
+    owner_inode: u32, ntfs_inode: u64,
+    streams: &crate::metadata::streams::Layout,
+) -> io::Result<()> {
+    use std::process::{Command,Stdio};
+    use crate::metadata::streams::invalid;
+    let expected = streams.streams.get(&owner_inode).map(Vec::as_slice).unwrap_or_default();
+    let mut buffers = Box::new([[0;65536];2]);
+    for (name,carrier) in expected {
+        let name = String::from_utf16(name).map_err(|_|invalid())?;
+        let diagnostic = tempfile::NamedTempFile::new()?;
+        let mut child = Command::new("ntfscat").args(["-i",&ntfs_inode.to_string(),"-n",&name]).arg(image)
+            .stdout(Stdio::piped()).stderr(diagnostic.reopen()?).spawn()?;
+        let mut stdout = child.stdout.take().ok_or_else(invalid)?;
+        let size = reader.scan_file_size(*carrier)?;
+        let result = reader.verify_regular_file(*carrier,size,&mut stdout,&mut buffers);
+        if result.is_err() { let _ = child.kill(); }
+        drop(stdout);
+        let status = child.wait()?;
+        if !status.success() { return Err(io::Error::other(format!("NTFS stream {name:?} read failed: {}",std::fs::read_to_string(diagnostic.path())?))); }
+        result.map_err(|err|io::Error::new(err.kind(),format!("NTFS stream {name:?}: {err}")))?;
+    }
+    Ok(())
 }

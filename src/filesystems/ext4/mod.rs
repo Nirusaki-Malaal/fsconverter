@@ -74,6 +74,7 @@ pub struct FsNode {
     pub crtime: InodeTime,
     pub kind: FsNodeKind,
     pub dos_attributes: u32,
+    pub(crate) stream_tag: Option<crate::metadata::streams::Tag>,
     pub(crate) metadata: PosixMetadata,
 }
 
@@ -891,7 +892,11 @@ impl<'a> Ext4Reader<'a> {
                 "duplicate ext4 DOS attributes",
             ));
         }
+        if inline.stream_tag.is_some() && external.stream_tag.is_some() {
+            return Err(crate::metadata::streams::invalid());
+        }
         Ok(dos_xattr::Attributes {
+            stream_tag: inline.stream_tag.or(external.stream_tag),
             dos: inline.dos.or(external.dos),
             other: inline.other || external.other,
         })
@@ -932,6 +937,16 @@ impl<'a> Ext4Reader<'a> {
             return Err(mismatch());
         }
         Ok(())
+    }
+
+    /// Check file type and length without reading any payload bytes.
+    pub(crate) fn scan_file_size(&self, inode: u32) -> io::Result<u64> {
+        let raw = self.read_inode_raw(inode)?;
+        Ok(u64::from(u32_le(&raw,4)) | (u64::from(u32_le(&raw,0x6c)) << 32))
+    }
+
+    pub fn verify_regular_file_size(&self, inode: u32, source_size: u64) -> io::Result<()> {
+        check_regular_file_size(&self.read_inode_raw(inode)?, source_size)
     }
 
     pub fn verify_regular_file(
@@ -1076,6 +1091,7 @@ impl<'a> Ext4Reader<'a> {
                     kind,
                     metadata: read_posix_metadata(&raw, attributes.other),
                     dos_attributes: attributes.dos.unwrap_or(0),
+                    stream_tag: attributes.stream_tag,
                 },
             );
         }

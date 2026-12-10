@@ -249,6 +249,10 @@ pub(crate) fn check_export_metadata(
     scan: &crate::filesystems::ext4::Ext4ScanResult,
     allow_permissions_loss: bool,
 ) -> io::Result<()> {
+    let stream_layout = crate::metadata::streams::Layout::scan(scan)?;
+    if !stream_layout.excluded.is_empty() && !crate::engine::mixed::enabled() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"restoring alternate streams requires --allow-data-rewrite (mixed mode)"));
+    }
     for (&inode, node) in &scan.nodes {
         if matches!(
             node.kind,

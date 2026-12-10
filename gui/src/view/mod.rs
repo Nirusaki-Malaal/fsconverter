@@ -32,6 +32,8 @@ pub struct Converter {
     partition: Option<Entry>,
     target: Option<Filesystem>,
     allow_loss: bool,
+    verify_contents: bool,
+    allow_rewriting: bool,
     ntfs_mapping: Option<PathBuf>,
     choosing_mapping: bool,
     state: State,
@@ -51,6 +53,8 @@ impl Converter {
             partition: None,
             target: None,
             allow_loss: false,
+            verify_contents: true,
+            allow_rewriting: false,
             ntfs_mapping: None,
             choosing_mapping: false,
             state: State::Loading,
@@ -84,6 +88,8 @@ impl Converter {
         self.partition = Some(partition);
         self.target = None;
         self.allow_loss = false;
+        self.verify_contents = true;
+        self.allow_rewriting = false;
         self.ntfs_mapping = None;
     }
 
@@ -190,6 +196,8 @@ impl Converter {
             partition,
             target,
             allow_loss: self.allow_loss,
+            verify_contents: self.verify_contents,
+            allow_rewriting: self.allow_rewriting,
             ntfs_mapping: self.ntfs_mapping.clone(),
             commit,
         });

@@ -1,6 +1,6 @@
 # fsconverter
 
-Convert offline Linux GPT data partitions between **ext4**, **NTFS**, and **Btrfs** using **in-place, no-copy algorithms**. All six directions reuse the original file-data blocks on supported layouts. The converter builds new filesystem metadata, verifies the staged result, and refuses conversions that would require moving file data.
+Convert offline Linux GPT data partitions between **ext4**, **NTFS**, and **Btrfs** using **in-place, no-copy algorithms**. All six directions reuse the original file-data blocks on supported layouts. The converter builds new filesystem metadata, verifies the staged result, and by default refuses conversions that would require moving file data. Optional mixed mode selectively rewrites supported incompatible representations.
 
 > [!IMPORTANT]
 > The current converter needs reserved space between the filesystem and the end of the same partition. This space holds the changed metadata blocks, the snapshot index, and a 16 KiB recovery journal. The new metadata backup mechanism that uses free blocks inside the filesystem is **unfinished and locked out**.
@@ -18,11 +18,19 @@ Convert offline Linux GPT data partitions between **ext4**, **NTFS**, and **Btrf
 
 The former file-copy conversion pipelines and unsafe shrink workflow have been removed. Verification reads file contents and checksums. Metadata construction still writes directory entries, allocation maps, attributes, and recovery records.
 
+## Optional mixed mode
+
+The GUI's **Allow rewriting incompatible data** toggle is off by default. The CLI equivalent is `--allow-data-rewrite`.
+
+Currently, mixed mode supports small NTFS files stored inside MFT records, including hardlinks, when converting to ext4 or Btrfs. Each unique resident file is written to a free source cluster through the staged snapshot and checked byte for byte, including when full content verification is disabled. Ordinary nonresident file extents retain their original disk locations. The activity log reports rewritten bytes, files, and allocated clusters. Extra free clusters and recovery storage are required.
+
+Alternate streams, encoded/compressed data, shared Btrfs extents and other unsupported layouts still stop conversion. This toggle does not enable a whole-filesystem file-copy fallback. Preflight checks partition eligibility, while staging determines whether the file layouts can be converted.
+
 ## Metadata backup status
 
 **Unfinished and locked out.** The experimental backup backend can select blocks free in both filesystem layouts and test checksummed metadata replay. It is compiled only for unit tests and is unavailable to the CLI, GUI, and production library builds.
 
-The existing partition-tail snapshot and journal remain the active recovery mechanism. Interrupted staging can be discarded, and interrupted publication can resume. Recovery storage depends on the changed metadata and its index. A fixed 100 MB allocation is insufficient for some volumes.
+The existing partition-tail snapshot and journal remain the active recovery mechanism. Interrupted staging can be discarded, and interrupted publication can resume. Recovery storage depends on changed blocks and their index, including newly materialized data in mixed mode. A fixed 100 MB allocation is insufficient for some volumes.
 
 ## Prerequisites
 
@@ -94,7 +102,7 @@ I take no responsibility for data loss, corruption, or recovery costs.
 ### Conversion Routes & Metadata Rules
 
 - NTFS destinations refuse layouts that would move file data or rename entries, and refuse symlinks and special files. `--allow-lossy-metadata` permits replacing Linux ownership and permissions.
-- NTFS imports require `--allow-lossy-metadata`. An explicit `--ntfs-user-map` can project supported Windows permissions into Linux ACLs while preserving the original security descriptors. Resident file data and alternate streams that would have to move are refused.
+- NTFS imports require `--allow-lossy-metadata`. An explicit `--ntfs-user-map` can project supported Windows permissions into Linux ACLs while preserving the original security descriptors. Resident file data requires optional mixed mode. Alternate streams are still refused.
 - Btrfs destinations disable small-file inlining and refuse files in Btrfs's reserved disk areas. Btrfs exports refuse encoded, inline, or shared extents that the destination cannot reference directly.
 
 Before any route authorizes a merge, fsconverter audits the persisted snapshot for writes to file-data blocks. Required recovery space varies with the volume and its metadata. The activity log reports the verified size of the staged changes before merge.

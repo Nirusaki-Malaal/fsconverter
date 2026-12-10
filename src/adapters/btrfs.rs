@@ -43,11 +43,12 @@ pub fn check(path: &Path) -> io::Result<()> {
             "Btrfs image has a pending tree log. Cleanly unmount it before converting",
         ));
     }
-    run_tool(
-        Command::new("btrfs")
-            .args(["check", "--readonly", "--check-data-csum"])
-            .arg(path),
-    )
+    let mut check = Command::new("btrfs");
+    check.args(["check", "--readonly"]);
+    if crate::engine::verification::content_enabled() {
+        check.arg("--check-data-csum");
+    }
+    run_tool(check.arg(path))
 }
 
 pub fn has_btrfs_quotas(image: &Path) -> io::Result<bool> {

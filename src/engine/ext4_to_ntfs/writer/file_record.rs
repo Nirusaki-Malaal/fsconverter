@@ -22,13 +22,16 @@ pub(super) struct FileData<'a> {
 }
 
 impl FileData<'_> {
+    fn attribute(&self, id: u16, vcn: u64, runs: &[ExtentRun]) -> Vec<u8> {
+        self.named_attribute(&[], id, vcn, runs)
+    }
     fn sparse(&self) -> bool {
         self.inline.is_none() && self.extents.iter().any(|run| run.lcn.is_none())
     }
 
-    fn attribute(&self, id: u16, vcn: u64, runs: &[ExtentRun]) -> Vec<u8> {
+    pub(super) fn named_attribute(&self, name: &[u16], id: u16, vcn: u64, runs: &[ExtentRun]) -> Vec<u8> {
         if let Some(data) = self.inline {
-            return build_resident_attr(AT_DATA, &[], 0, id, data);
+            return build_resident_attr(AT_DATA, name, 0, id, data);
         }
         let clusters: u64 = runs.iter().map(|run| run.len).sum();
         let first = vcn == 0;
@@ -50,7 +53,7 @@ impl FileData<'_> {
         let size = if first { self.size } else { 0 };
         build_non_resident_attr(
             AT_DATA,
-            &[],
+            name,
             flags,
             id,
             vcn,
@@ -134,7 +137,7 @@ fn extend_filenames(
     Ok(())
 }
 
-fn store_attribute_list(
+pub(super) fn store_attribute_list(
     writer: &mut SafeDiskWriter<'_>,
     list: &[u8],
     id: u16,

@@ -76,7 +76,7 @@ fn check_tree(root: &Path, destination: Filesystem, mapping: Option<&Mapping>) -
                 .map_err(|err| io::Error::new(err.kind(), format!("{display:?}: {err}")))?;
         }
         destination.check_linux_import_entry(display, kind)?;
-        if streams::names(&path)?.next().is_some() {
+        if streams::names(&path)?.next().is_some() && !crate::engine::mixed::enabled() {
             return Err(invalid(format!(
                 "alternate NTFS data streams cannot retain their disk locations: {}",
                 display.display()

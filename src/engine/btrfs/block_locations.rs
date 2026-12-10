@@ -282,3 +282,18 @@ fn append_extent(ranges: &mut Vec<(u64, u64, u64)>, logical: u64, physical: u64,
         ranges.push((logical, physical, len));
     }
 }
+
+
+pub(super) fn verify_streams(root: &Path, device: &Path, streams: &crate::adapters::ntfs::streams::Plan) -> io::Result<()> {
+    if streams.streams.is_empty() { return Ok(()); }
+    let chunks = single_stripe_chunks(device)?;
+    for stream in &streams.streams {
+        let mut expected = Vec::new();
+        for run in &stream.blocks.runs {
+            if let Some(disk) = run.disk_cluster { append_extent(&mut expected, run.logical_cluster, disk, run.clusters); }
+        }
+        let actual = physical_extents(extents(&root.join(&stream.relative))?, &chunks)?;
+        if actual != expected { return Err(malformed()); }
+    }
+    Ok(())
+}

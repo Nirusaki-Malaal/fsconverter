@@ -32,6 +32,7 @@ fn read_directory_matches(
     source_path: &Path,
     target_inode: u32,
     pending: &mut Vec<(PathBuf, u32)>,
+    store: Option<&str>,
 ) -> io::Result<()> {
     let mut target: HashMap<_, _> = reader
         .directory_entries(target_inode)?
@@ -56,6 +57,7 @@ fn read_directory_matches(
     }
     if target_inode == EXT4_ROOT {
         target.remove("lost+found");
+        if let Some(store) = store { target.remove(store); }
     }
     if !target.is_empty() {
         return Err(io::Error::new(
@@ -91,7 +93,10 @@ fn record_dos_attributes(
     Ok(Some((flags, mode)))
 }
 
-pub fn restore_and_verify(root: &Path, mut image: &File, image_path: &Path) -> io::Result<()> {
+pub fn restore_and_verify(root: &Path, image: &File, image_path: &Path) -> io::Result<()> {
+    restore_and_verify_with_store(root, image, image_path, None)
+}
+pub(crate) fn restore_and_verify_with_store(root: &Path, mut image: &File, image_path: &Path, store: Option<&str>) -> io::Result<()> {
     let reader = Ext4Reader::open(image, image.seek(SeekFrom::End(0))?)?;
     let mut script = inode_edit_script(image_path)?;
     let mut commands = BufWriter::new(script.as_file_mut());
@@ -129,21 +134,24 @@ pub fn restore_and_verify(root: &Path, mut image: &File, image_path: &Path) -> i
             new_times.push((inode, desired));
         }
         if metadata.is_dir() {
-            read_directory_matches(&reader, &source_path, inode, &mut pending)?;
+            read_directory_matches(&reader, &source_path, inode, &mut pending, store)?;
         } else if metadata.is_symlink() {
             let destination = source_path.read_link()?;
             reader.verify_symlink(inode, destination.as_os_str().as_bytes())?;
         } else {
-            reader
-                .verify_regular_file(
-                    inode,
-                    metadata.len(),
-                    &mut File::open(&source_path)?,
-                    &mut buffers,
-                )
-                .map_err(|err| {
-                    io::Error::new(err.kind(), format!("{}: {err}", source_path.display()))
-                })?;
+            reader.verify_regular_file_size(inode, metadata.len())?;
+            if crate::engine::verification::content_enabled() {
+                reader
+                    .verify_regular_file(
+                        inode,
+                        metadata.len(),
+                        &mut File::open(&source_path)?,
+                        &mut buffers,
+                    )
+                    .map_err(|err| {
+                        io::Error::new(err.kind(), format!("{}: {err}", source_path.display()))
+                    })?;
+            }
         }
     }
     commands.flush()?;

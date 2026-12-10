@@ -10,15 +10,17 @@ use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
 
 const USAGE: &str = "Usage:
   partition-converter status GPT_PARTITION
-  partition-converter preflight GPT_PARTITION SOURCE DESTINATION [--allow-lossy-metadata] [--ntfs-user-map FILE]
-  partition-converter convert GPT_PARTITION SOURCE DESTINATION --commit [--allow-lossy-metadata] [--ntfs-user-map FILE]
+  partition-converter preflight GPT_PARTITION SOURCE DESTINATION [--allow-lossy-metadata] [--ntfs-user-map FILE] [--allow-data-rewrite]
+  partition-converter convert GPT_PARTITION SOURCE DESTINATION --commit [--allow-lossy-metadata] [--ntfs-user-map FILE] [--allow-data-rewrite]
   partition-converter recover GPT_PARTITION
 
 Filesystems: ext4, ntfs, btrfs
 All six routes preserve file block locations for supported layouts.
 Conversion requires an offline GPT partition with room for metadata recovery.
 --allow-lossy-metadata permits the route's documented permission and metadata replacements.
-A layout that would require copying or moving file data is refused.";
+--allow-data-rewrite enables resident NTFS files and reversible alternate-stream translation.
+Nonresident stream blocks are reused. Resident values require free clusters.
+Other unsupported layouts are refused. Rewriting is disabled by default.";
 
 fn usage() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, USAGE)
@@ -28,10 +30,11 @@ fn filesystem(value: &OsStr) -> io::Result<Filesystem> {
     value.to_str().ok_or_else(usage)?.parse()
 }
 
-fn options(mut flags: &[OsString]) -> io::Result<(bool, Option<&Path>, bool)> {
+fn options(mut flags: &[OsString]) -> io::Result<(bool, Option<&Path>, bool, bool)> {
     let mut allow_loss = false;
     let mut ntfs_map = None;
     let mut allow_shrink = false;
+    let mut rewrite = false;
     while !flags.is_empty() {
         match flags {
             [flag, rest @ ..] if flag == "--allow-lossy-metadata" && !allow_loss => {
@@ -46,10 +49,14 @@ fn options(mut flags: &[OsString]) -> io::Result<(bool, Option<&Path>, bool)> {
                 allow_shrink = true;
                 flags = rest;
             }
+            [flag, rest @ ..] if flag == "--allow-data-rewrite" && !rewrite => {
+                rewrite = true;
+                flags = rest;
+            }
             _ => return Err(usage()),
         }
     }
-    Ok((allow_loss, ntfs_map, allow_shrink))
+    Ok((allow_loss, ntfs_map, allow_shrink, rewrite))
 }
 
 fn run() -> io::Result<()> {
@@ -75,37 +82,39 @@ fn run() -> io::Result<()> {
             print_preflight(layout);
         }
         [action, path, source, destination, flags @ ..] if action == "preflight" => {
-            let (allow_loss, mapping, allow_shrink) = options(flags)?;
+            let (allow_loss, mapping, allow_shrink, rewrite) = options(flags)?;
             let source = filesystem(source)?;
             let destination = filesystem(destination)?;
             refuse_retired_mode(allow_shrink, source, destination)?;
             if let Some(path) = mapping {
                 partition_conversion::check_ntfs_mapping(source, destination, allow_loss, path)?;
             }
-            let layout = partition_preflight::inspect_with_consent(
+            let layout = ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || partition_preflight::inspect_with_consent(
                 Path::new(path),
                 source,
                 destination,
                 None,
                 allow_loss,
-            )?;
+            ))?;
             print_preflight(layout);
         }
         [action, path, source, destination, commit, flags @ ..]
             if action == "convert" && commit == "--commit" =>
         {
-            let (allow_loss, mapping, allow_shrink) = options(flags)?;
+            let (allow_loss, mapping, allow_shrink, rewrite) = options(flags)?;
             let source = filesystem(source)?;
             let destination = filesystem(destination)?;
             refuse_retired_mode(allow_shrink, source, destination)?;
-            partition_conversion::convert_with_ntfs_mapping(
-                Path::new(path),
-                source,
-                destination,
-                allow_loss,
-                None,
-                mapping,
-            )?;
+            ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
+                partition_conversion::convert_with_ntfs_mapping(
+                    Path::new(path),
+                    source,
+                    destination,
+                    allow_loss,
+                    None,
+                    mapping,
+                )
+            })?;
             println!(
                 "Converted {} from {source} to {destination}.",
                 Path::new(path).display()

@@ -12,6 +12,7 @@ const NAME: &[u8] = b"ntfs.dos_attributes";
 pub(super) struct Attributes {
     pub dos: Option<u32>,
     pub other: bool,
+    pub stream_tag: Option<crate::metadata::streams::Tag>,
 }
 
 fn find(entries: &[u8], value_area: &[u8]) -> io::Result<Attributes> {
@@ -35,6 +36,12 @@ fn find(entries: &[u8], value_area: &[u8]) -> io::Result<Attributes> {
             let start = usize::from(u16_le(entry, 2));
             let value = value_area.get(start..start + 8).ok_or_else(invalid)?;
             found.dos = Some(dos_attributes::decode(value)?);
+        } else if entry[1] == 4 && name == crate::metadata::streams::EXT4_NAME {
+            if found.stream_tag.is_some() || u32_le(entry, 4) != 0 { return Err(invalid()); }
+            let start = usize::from(u16_le(entry, 2));
+            let len = u32_le(entry, 8) as usize;
+            let value = value_area.get(start..start.checked_add(len).ok_or_else(invalid)?).ok_or_else(invalid)?;
+            found.stream_tag = Some(crate::metadata::streams::Tag::decode(value)?);
         } else if entry[1] != EXT4_XATTR_INDEX_SYSTEM || name != b"data" {
             found.other = true;
         }

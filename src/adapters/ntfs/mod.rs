@@ -4,7 +4,7 @@ mod import;
 pub mod linux_metadata;
 mod names;
 pub mod permissions;
-mod streams;
+pub(crate) mod streams;
 
 use std::io;
 use std::path::Path;
@@ -60,3 +60,6 @@ pub fn export_label<'a>(requested: &'a str, source: &'a str) -> &'a str {
         DEFAULT_LABEL
     }
 }
+
+pub(crate) mod resident;
+mod data_attributes;

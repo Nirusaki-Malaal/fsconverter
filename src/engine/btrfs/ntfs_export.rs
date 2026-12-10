@@ -20,12 +20,15 @@ pub(crate) fn stage(
     let label = read_label(source)?;
     let label = ntfs::export_label("", &label);
     Filesystem::Ntfs.validate_label(label)?;
+    let original = DeviceMount::open(source, Filesystem::Btrfs, false)?;
+    let stream_mapping = crate::metadata::streams::Mounted::read(original.path())?;
+    drop(original);
     let payload = ext4_export::stage(source, snapshot)?;
     ext4_to_ntfs::stage_bound_ext4(snapshot, start_sector, label, allow_permissions_loss)?;
     let original = DeviceMount::open(source, Filesystem::Btrfs, false)?;
-    let converted = ReadOnlyMount::open(snapshot)?;
-    conversion::verify_file_tree(original.path(), converted.path())?;
-    tree_metadata::restore(original.path(), converted.path(), |path, output, input| {
+    let mut converted = ReadOnlyMount::open(snapshot)?;
+    conversion::verify_file_tree_with_store(original.path(), converted.path(), stream_mapping.store.as_ref().and_then(|s|s.to_str()))?;
+    tree_metadata::restore_without_store(original.path(), converted.path(), stream_mapping.store.as_deref(), |path, output, input| {
         let source = timestamps::source_times(input, path, Filesystem::Ntfs)?;
         let actual = ntfs_times::read(output)?;
         if [
@@ -51,6 +54,9 @@ pub(crate) fn stage(
         }
         Ok(())
     })?;
+    let identities = ntfs::streams::restored_identities(converted.path(), &stream_mapping)?;
+    converted.close()?;
+    ntfs::streams::verify_restored(original.path(), snapshot, &stream_mapping, &identities)?;
     Filesystem::Ntfs.check_output_label(snapshot, label)?;
     Ok(payload)
 }

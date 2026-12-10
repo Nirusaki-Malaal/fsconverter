@@ -50,11 +50,19 @@ fn has_times(metadata: &Metadata, times: &Timestamps) -> bool {
 pub fn restore(
     source: &Path,
     destination: &Path,
+    restore_entry: impl FnMut(&Path, &Path, &Metadata) -> io::Result<()>,
+) -> io::Result<()> {
+    restore_without_store(source, destination, None, restore_entry)
+}
+
+pub(super) fn restore_without_store(
+    source: &Path, destination: &Path, store: Option<&Path>,
     mut restore_entry: impl FnMut(&Path, &Path, &Metadata) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut pending = vec![source.to_owned()];
     let mut links = InodePairs::default();
     while let Some(path) = pending.pop() {
+        if store.is_some_and(|store| path.strip_prefix(source).ok() == Some(store)) { continue; }
         let input = path.symlink_metadata()?;
         if input.is_dir() {
             for entry in path.read_dir()? {

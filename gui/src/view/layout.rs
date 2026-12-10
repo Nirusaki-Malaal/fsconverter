@@ -244,6 +244,38 @@ impl Converter {
                 ))
             },
         )
+        .child(toggle(
+            "verify-contents",
+            "Verify file contents (slower)",
+            self.verify_contents,
+            !locked,
+            cx.listener(|this, _, _, cx| {
+                this.verify_contents = !this.verify_contents;
+                this.clear_validation();
+                cx.notify();
+            }),
+        ))
+        .child(toggle(
+            "allow-rewriting",
+            "Allow rewriting incompatible data",
+            self.allow_rewriting,
+            !locked,
+            cx.listener(|this, _, _, cx| {
+                this.allow_rewriting = !this.allow_rewriting;
+                this.clear_validation();
+                cx.notify();
+            }),
+        ))
+        .when(self.allow_rewriting, |form| {
+            form.child(div().text_sm().text_color(rgb(WARN)).child(
+                "Mixed mode supports resident NTFS files and reversible alternate streams. Existing stream blocks are reused; resident values need free clusters. Compressed data remains unsupported.",
+            ))
+        })
+        .when(!self.verify_contents, |form| {
+            form.child(div().text_sm().text_color(rgb(WARN)).child(
+                "Fast mode skips full content comparisons. Data corruption may go undetected. Filesystem and block-location checks still run.",
+            ))
+        })
     }
 
     fn activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -382,9 +414,19 @@ impl Converter {
         }
         if self.confirm {
             let prompt = format!(
-                "Convert {} to {} in place?",
+                "Convert {} to {} in place?{}{}",
                 self.partition.as_ref().unwrap().path.display(),
                 self.target.unwrap(),
+                if self.allow_rewriting {
+                    " Mixed mode may rewrite resident NTFS file and stream values."
+                } else {
+                    ""
+                },
+                if self.verify_contents {
+                    ""
+                } else {
+                    " Full content verification is disabled."
+                },
             );
             return div()
                 .flex()

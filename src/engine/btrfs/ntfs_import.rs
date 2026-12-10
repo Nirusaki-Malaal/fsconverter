@@ -22,7 +22,7 @@ pub(crate) fn stage(
 ) -> io::Result<BitSet> {
     let label = read_label(source)?;
     Filesystem::Btrfs.validate_label(&label)?;
-    let blocks = ntfs_to_ext4::stage(source, snapshot, mapping, false)?;
+    let (blocks, streams) = ntfs_to_ext4::stage_with_streams(source, snapshot, mapping, false)?;
     conversion::check_payload_locations(&blocks.payload)?;
     let original = ntfs::open_checked_import(source, Filesystem::Btrfs, mapping)?;
     let root = original.mount.path();
@@ -51,7 +51,9 @@ pub(crate) fn stage(
             },
         )
     })?;
-    conversion::verify_file_tree(root, converted.path())?;
+    conversion::verify_file_tree_with_store(root, converted.path(), streams.store.as_deref())?;
+    streams.verify(&std::fs::File::open(snapshot)?, converted.path())?;
+    block_locations::verify_streams(converted.path(), snapshot, &streams)?;
     block_locations::verify_bound_tree(root, converted.path(), snapshot, &blocks)?;
     converted.close()?;
     Filesystem::Btrfs.check_output_label(snapshot, &label)?;

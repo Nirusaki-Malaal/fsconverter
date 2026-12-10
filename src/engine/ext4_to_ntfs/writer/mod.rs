@@ -18,6 +18,7 @@ mod disk;
 mod file_record;
 mod names;
 mod volume;
+mod streams;
 
 use disk::SafeDiskWriter;
 
@@ -73,6 +74,7 @@ pub fn convert_ext4_to_ntfs(
 ) -> io::Result<ConversionReport> {
     // 1. Generate canonical NTFS 3.1 system template in sparse temp file
     let mut tmpl = NtfsTemplate::generate(scan.dev_bytes, label, part_start_sector, temp_dir)?;
+    let stream_layout = crate::metadata::streams::Layout::scan(&scan)?;
     let volume_clusters = tmpl.volume_clusters;
     super::check_payload_locations(&scan, volume_clusters)?;
 
@@ -168,7 +170,7 @@ pub fn convert_ext4_to_ntfs(
     let mut ext4_to_mft: HashMap<u32, (u64, u16)> = HashMap::new();
     ext4_to_mft.insert(EXT4_ROOT_INO, (NTFS_ROOT_MFT, NTFS_ROOT_SEQ));
 
-    let mut ordered_ext4_inos: Vec<u32> = scan.nodes.keys().copied().collect();
+    let mut ordered_ext4_inos: Vec<u32> = scan.nodes.keys().filter(|ino| !stream_layout.excluded.contains(ino)).copied().collect();
     ordered_ext4_inos.sort_unstable();
 
     let mut symlinks_skipped = 0usize;
@@ -227,6 +229,14 @@ pub fn convert_ext4_to_ntfs(
                     inline: inline_data.as_deref(),
                     extents,
                 };
+                if let Some(named) = stream_layout.streams.get(&ino) {
+                    if !crate::adapters::ntfs::accepts_link_count(filenames.len() as u64) { return Err(crate::metadata::streams::invalid()); }
+                    let attrs = streams::file_attributes(node,filenames,file);
+                    streams::write(&mut writer,&mut mft_records,reference,filenames.len() as u16,super::format::MFT_REC_IN_USE,attrs,named,&scan,&tmpl.upcase)?;
+                    files_converted += 1;
+                    hardlinks_preserved += filenames.len().saturating_sub(1);
+                    continue;
+                }
                 let result = file_record::write_record(
                     &mut writer,
                     &mut mft_records,
@@ -252,6 +262,13 @@ pub fn convert_ext4_to_ntfs(
                     items,
                     &tmpl.upcase,
                 )?;
+                if let Some(named) = stream_layout.streams.get(&ino) {
+                    let record = &mft_records[reference.0 as usize];
+                    let attrs = parse_mft_attrs(record);
+                    let links = get_u16(record,0x12);
+                    let flags = get_u16(record,0x16);
+                    streams::write(&mut writer,&mut mft_records,reference,links,flags,attrs,named,&scan,&tmpl.upcase)?;
+                }
                 dirs_converted += 1;
             }
             FsNodeKind::Symlink => {}
