@@ -99,12 +99,6 @@ fn run() -> io::Result<()> {
                         "--free-block does not support --ntfs-user-map yet",
                     ));
                 }
-                if rewrite {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "--free-block does not support --allow-data-rewrite yet",
-                    ));
-                }
                 let layout = partition_preflight::check_free_block(
                     Path::new(path),
                     source,

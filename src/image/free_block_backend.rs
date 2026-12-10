@@ -135,7 +135,7 @@ where
         // bitsets are widened to the whole partition with the tail marked used.
         let source_free = extend(&staged.source_free, self.geometry.partition_blocks);
         let destination_free = extend(&staged.destination_free, self.geometry.partition_blocks);
-        let protected = extend(&staged.payload, self.geometry.partition_blocks);
+        let protected = extend(&staged.protected, self.geometry.partition_blocks);
         let image = File::open(&staged.path)?;
         let ready = metadata_replay::prepare(
             &self.partition,

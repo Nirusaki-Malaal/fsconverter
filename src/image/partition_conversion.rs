@@ -193,12 +193,6 @@ pub fn convert_free_block(
             "--free-block currently supports only NTFS to ext4",
         ));
     }
-    if crate::engine::mixed::enabled() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "--free-block does not support --allow-data-rewrite yet",
-        ));
-    }
     validate_consent(route, allow_metadata_loss)?;
 
     let partition = Partition::open(path)?;

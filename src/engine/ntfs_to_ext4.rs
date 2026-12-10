@@ -158,6 +158,9 @@ pub(crate) struct StagedTemplate {
     pub path: PathBuf,
     pub size: u64,
     pub payload: BitSet,
+    /// File blocks whose content must not be rewritten. Resident values that
+    /// have to be materialized are deliberately absent from this map.
+    pub protected: BitSet,
     pub source_free: BitSet,
     pub destination_free: BitSet,
     pub changes: Vec<Change>,
@@ -171,12 +174,6 @@ pub(crate) fn build_template(
     read_source: &Path,
     final_ext4: bool,
 ) -> io::Result<StagedTemplate> {
-    if crate::engine::mixed::enabled() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "free-block staging does not support resident or alternate-stream rewriting yet",
-        ));
-    }
     probe_ntfs_shutdown(mount_source)?;
     let label = read_label(mount_source)?;
     Filesystem::Ext4.validate_label(&label)?;
@@ -184,8 +181,12 @@ pub(crate) fn build_template(
     // separate linear view of the same partition.
     let import = ntfs::open_checked_import(mount_source, Filesystem::Ext4, None)?;
     let root = import.mount.path();
-    let mut blocks = ntfs::block_locations::read_tree_blocks_inner(read_source, root, false)?;
-    let streams = ntfs::streams::Plan::read(read_source, root, &mut blocks)?;
+    let mut blocks = ntfs::block_locations::read_tree_blocks_inner(
+        read_source,
+        root,
+        crate::engine::mixed::enabled(),
+    )?;
+    let mut streams = ntfs::streams::Plan::read(read_source, root, &mut blocks)?;
     let source_free = ntfs::block_locations::read_free_clusters(read_source)?;
     if streams.store.is_some() || !streams.streams.is_empty() {
         return Err(io::Error::new(
@@ -203,19 +204,44 @@ pub(crate) fn build_template(
     let scratch = tempfile::Builder::new()
         .prefix("fsconverter-freeblock-")
         .tempdir()?;
+    // Resident values cannot stay in the MFT. Materialize them into a scratch
+    // file so the template can carry their new bytes; those blocks become part
+    // of the change list instead of being protected source payload.
+    let protected = blocks.payload.clone();
+    let materialized = scratch.path().join("resident");
+    let resident_file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&materialized)?;
+    resident_file.set_len(size)?;
+    ntfs::resident::materialize(root, &resident_file, &mut blocks, &source_free, size)?;
+    streams.materialize(&resident_file, &mut blocks, &source_free, size)?;
     let path = scratch.path().join("ext4");
     ext4::extent_writer::build_with_streams(
         root, &blocks, &path, size, &label, false, final_ext4, &streams,
     )?;
-    let template = File::open(&path)?;
+    let template = File::options().read(true).write(true).open(&path)?;
+    let mut buffer = vec![0; BLOCK_SIZE as usize];
+    for block in 0..blocks.payload.len() {
+        if !blocks.payload.get(block) || protected.get(block) {
+            continue;
+        }
+        // Newly materialized file data: copy it into the template so replay can
+        // publish it like any other changed block.
+        resident_file.read_exact_at(&mut buffer, block * BLOCK_SIZE)?;
+        template.write_all_at(&buffer, block * BLOCK_SIZE)?;
+    }
+    template.sync_all()?;
     let scan = ext4::open(&template, size)?.scan()?;
     let destination_free = scan.ext4_free_map;
     let total = blocks.payload.len();
     let mut changes = Vec::new();
     for block in 0..total {
-        // Matches extent_writer::stage_metadata: block zero plus every block
-        // that the destination owns and the source does not hold as payload.
-        if block == 0 || (!destination_free.get(block) && !blocks.payload.get(block)) {
+        // Matches extent_writer::stage_metadata for ordinary payload, but a
+        // materialized resident block is a destination change even though the
+        // running payload map now marks it as file data.
+        if block == 0 || (!destination_free.get(block) && !protected.get(block)) {
             changes.push(Change {
                 destination_block: block,
                 image_block: block,
@@ -227,6 +253,7 @@ pub(crate) fn build_template(
         path,
         size,
         payload: blocks.payload,
+        protected,
         source_free,
         destination_free,
         changes,

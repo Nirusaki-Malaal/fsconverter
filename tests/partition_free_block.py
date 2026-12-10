@@ -44,18 +44,21 @@ def ext4_blocks(device, name):
     return [int(block) for block in run("debugfs", "-R", f"blocks /{name}", device).split()]
 
 
-def convert(binary, device, env=None):
+def convert(binary, device, env=None, rewrite=True):
+    args = [
+        binary,
+        "convert",
+        device,
+        "ntfs",
+        "ext4",
+        "--commit",
+        "--allow-lossy-metadata",
+        "--free-block",
+    ]
+    if rewrite:
+        args.append("--allow-data-rewrite")
     return subprocess.run(
-        [
-            binary,
-            "convert",
-            device,
-            "ntfs",
-            "ext4",
-            "--commit",
-            "--allow-lossy-metadata",
-            "--free-block",
-        ],
+        args,
         capture_output=True,
         env=env,
         timeout=600,
@@ -70,6 +73,8 @@ def shrunk_volume(root):
         "large": bytes(range(256)) * 128,
         "medium": b"M" * 8192,
         "small": b"S" * 4096,
+        # Small enough to live inside the MFT, so it exercises mixed mode.
+        "resident": b"resident value",
     }
     with partition(root, 512, partition_mib=192) as (image, device):
         run("mkntfs", "-FQ", device)
@@ -92,7 +97,9 @@ def shrunk_volume(root):
         run("ntfsfix", "-d", device)
 
         before = {name: ntfs_blocks(device, name) for name in files}
-        assert all(before.values())
+        # The resident file has no data clusters of its own.
+        assert all(before[name] for name in ("large", "medium", "small"))
+        assert not before["resident"]
         yield image, device, files, before
 
 
@@ -100,7 +107,8 @@ def verify_ext4(device, files, before):
     run("e2fsck", "-fn", device)
     for name, data in files.items():
         assert run("debugfs", "-R", f"cat /{name}", device) == data, name
-        assert ext4_blocks(device, name) == before[name], name
+        if before[name]:
+            assert ext4_blocks(device, name) == before[name], name
 
 
 def verify_ntfs(device, files):
@@ -110,13 +118,25 @@ def verify_ntfs(device, files):
 
 
 def exercise(binary, root):
+    scenario = root / "strict"
+    with shrunk_volume(scenario) as (image, device, files, before):
+        table = run("sfdisk", "--dump", image)
+        # Without mixed mode the resident file must be refused before any
+        # destination write, leaving the NTFS source intact.
+        result = convert(binary, device, rewrite=False)
+        assert result.returncode != 0, result.stdout
+        assert b"resident" in result.stderr.lower(), result.stderr
+        verify_ntfs(device, files)
+        assert run("sfdisk", "--dump", image) == table
+    print("strict mode refused the resident file and left the source intact")
+
     scenario = root / "clean"
     with shrunk_volume(scenario) as (image, device, files, before):
         table = run("sfdisk", "--dump", image)
         run(binary, "preflight", device, "ntfs", "ext4",
-            "--allow-lossy-metadata", "--free-block")
+            "--allow-lossy-metadata", "--allow-data-rewrite", "--free-block")
         run(binary, "convert", device, "ntfs", "ext4", "--commit",
-            "--allow-lossy-metadata", "--free-block")
+            "--allow-lossy-metadata", "--allow-data-rewrite", "--free-block")
         verify_ext4(device, files, before)
         assert run("sfdisk", "--dump", image) == table
     print("clean free-block conversion preserved bytes, blocks and GPT")
@@ -135,7 +155,7 @@ def exercise(binary, root):
         assert run("sfdisk", "--dump", image) == table
         # The recovered partition can still be converted.
         run(binary, "convert", device, "ntfs", "ext4", "--commit",
-            "--allow-lossy-metadata", "--free-block")
+            "--allow-lossy-metadata", "--allow-data-rewrite", "--free-block")
         verify_ext4(device, files, before)
         assert run("sfdisk", "--dump", image) == table
     print("interrupted staging was discarded and the source stayed intact")
