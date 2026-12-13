@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::image::bitmap::BitSet;
@@ -25,7 +25,16 @@ fn malformed() -> io::Error {
 }
 
 pub(super) fn verify(source: &Path, target: &Path, device: &Path) -> io::Result<()> {
-    verify_against(source, target, device, |path, _| extents(path))
+    let files = regular_files(source)?;
+    let paths: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+    let mut old: HashMap<_, _> = files
+        .iter()
+        .zip(crate::image::file_extents::read_many(&paths)?)
+        .map(|((_, metadata), ranges)| (metadata.ino(), ranges))
+        .collect();
+    verify_against(source, target, device, files, |_, inode| {
+        old.remove(&inode).ok_or_else(malformed)
+    })
 }
 
 pub(super) fn verify_bound_tree(
@@ -34,48 +43,73 @@ pub(super) fn verify_bound_tree(
     device: &Path,
     blocks: &SourceBlocks,
 ) -> io::Result<()> {
-    verify_against(source, target, device, |_, inode| {
-        let file = blocks.files.get(&inode).ok_or_else(malformed)?;
-        let mut runs = Vec::new();
-        for run in &file.runs {
-            if let Some(disk) = run.disk_cluster {
-                append_extent(&mut runs, run.logical_cluster, disk, run.clusters);
+    verify_against(
+        source,
+        target,
+        device,
+        regular_files(source)?,
+        |_, inode| {
+            let file = blocks.files.get(&inode).ok_or_else(malformed)?;
+            let mut runs = Vec::new();
+            for run in &file.runs {
+                if let Some(disk) = run.disk_cluster {
+                    append_extent(&mut runs, run.logical_cluster, disk, run.clusters);
+                }
             }
-        }
-        Ok(runs)
-    })
+            Ok(runs)
+        },
+    )
 }
 
 fn verify_against(
     source: &Path,
     target: &Path,
     device: &Path,
-    expected: impl Fn(&Path, u64) -> io::Result<Vec<(u64, u64, u64)>>,
+    files: Vec<(PathBuf, fs::Metadata)>,
+    mut expected: impl FnMut(&Path, u64) -> io::Result<Vec<(u64, u64, u64)>>,
 ) -> io::Result<()> {
     let chunks = single_stripe_chunks(device)?;
-    let mut directories = vec![source.to_path_buf()];
+    let paths = files
+        .iter()
+        .map(|(path, _)| {
+            path.strip_prefix(source)
+                .map(|relative| target.join(relative))
+                .map_err(io::Error::other)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let actual = crate::image::file_extents::read_many(&paths)?;
+    for ((path, metadata), ranges) in files.into_iter().zip(actual) {
+        let old = expected(&path, metadata.ino())?;
+        let new = physical_extents(ranges, &chunks)?;
+        if old != new {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Btrfs changed the file block locations for {:?}",
+                    path.strip_prefix(source).map_err(io::Error::other)?
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn regular_files(root: &Path) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
+    let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut directories = vec![root.to_owned()];
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let path = entry.path();
+            let path = entry?.path();
             let metadata = path.symlink_metadata()?;
             if metadata.is_dir() {
                 directories.push(path);
             } else if metadata.is_file() && seen.insert(metadata.ino()) {
-                let relative = path.strip_prefix(source).map_err(io::Error::other)?;
-                let old = expected(&path, metadata.ino())?;
-                let new = physical_extents(extents(&target.join(relative))?, &chunks)?;
-                if old != new {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Btrfs changed the file block locations for {relative:?}"),
-                    ));
-                }
+                files.push((path, metadata));
             }
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 fn single_stripe_chunks(device: &Path) -> io::Result<Vec<Chunk>> {
@@ -171,105 +205,63 @@ pub(super) fn read_tree_blocks(
     let chunks = single_stripe_chunks(device)?;
     let mut payload = BitSet::new(bytes / 4096);
     let mut files = HashMap::new();
-    let mut directories = vec![source.to_path_buf()];
-    while let Some(directory) = directories.pop() {
-        for entry in fs::read_dir(directory)? {
-            let path = entry?.path();
-            let metadata = path.symlink_metadata()?;
-            if metadata.is_dir() {
-                directories.push(path);
-            } else if metadata.is_file() && !files.contains_key(&metadata.ino()) {
-                let end = metadata.len().div_ceil(4096);
-                let mut logical = 0;
-                let mut runs = Vec::new();
-                for (start, block, len) in physical_extents(extents(&path)?, &chunks)? {
-                    if start < logical || start + len > end || block + len > payload.len() {
-                        return Err(malformed());
-                    }
-                    if start > logical {
-                        runs.push(DataRun {
-                            logical_cluster: logical,
-                            disk_cluster: None,
-                            clusters: start - logical,
-                        });
-                    }
-                    for cluster in block..block + len {
-                        if payload.get(cluster) {
-                            return Err(io::Error::new(io::ErrorKind::Unsupported,
-                                "Btrfs file blocks are shared by multiple extents and cannot be bound to ext4"));
-                        }
-                        payload.set(cluster);
-                    }
-                    runs.push(DataRun {
-                        logical_cluster: start,
-                        disk_cluster: Some(block),
-                        clusters: len,
-                    });
-                    logical = start + len;
-                }
-                if logical < end {
-                    runs.push(DataRun {
-                        logical_cluster: logical,
-                        disk_cluster: None,
-                        clusters: end - logical,
-                    });
-                }
-                files.insert(
-                    metadata.ino(),
-                    FileBlocks {
-                        bytes: metadata.len(),
-                        runs,
-                    },
-                );
+    let entries = regular_files(source)?;
+    let paths = entries
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    let extents = crate::image::file_extents::read_many(&paths)?;
+    for ((_, metadata), ranges) in entries.into_iter().zip(extents) {
+        let end = metadata.len().div_ceil(4096);
+        let mut logical = 0;
+        let mut runs = Vec::new();
+        for (start, block, len) in physical_extents(ranges, &chunks)? {
+            if start < logical || start + len > end || block + len > payload.len() {
+                return Err(malformed());
             }
+            if start > logical {
+                runs.push(DataRun {
+                    logical_cluster: logical,
+                    disk_cluster: None,
+                    clusters: start - logical,
+                });
+            }
+            for cluster in block..block + len {
+                if payload.get(cluster) {
+                    return Err(io::Error::new(io::ErrorKind::Unsupported,
+                                "Btrfs file blocks are shared by multiple extents and cannot be bound to ext4"));
+                }
+                payload.set(cluster);
+            }
+            runs.push(DataRun {
+                logical_cluster: start,
+                disk_cluster: Some(block),
+                clusters: len,
+            });
+            logical = start + len;
         }
+        if logical < end {
+            runs.push(DataRun {
+                logical_cluster: logical,
+                disk_cluster: None,
+                clusters: end - logical,
+            });
+        }
+        files.insert(
+            metadata.ino(),
+            FileBlocks {
+                bytes: metadata.len(),
+                runs,
+            },
+        );
     }
     Ok(SourceBlocks { payload, files })
 }
 
 fn extents(path: &Path) -> io::Result<Vec<(u64, u64, u64)>> {
-    let output = capture(
-        Command::new("filefrag")
-            .args(["-b4096", "-v", "--"])
-            .arg(path),
-    )?;
-    let report = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
-    let mut ranges: Vec<(u64, u64, u64)> = Vec::new();
-    for line in report.lines() {
-        let mut fields = line.split(':');
-        if !fields
-            .next()
-            .is_some_and(|field| field.trim().parse::<usize>().is_ok())
-        {
-            continue;
-        }
-        let mut number = || {
-            fields
-                .next()
-                .and_then(|field| field.split("..").next())
-                .and_then(|field| field.trim().parse::<u64>().ok())
-                .ok_or_else(malformed)
-        };
-        let (logical, physical, len) = (number()?, number()?, number()?);
-        logical.checked_add(len).ok_or_else(malformed)?;
-        physical
-            .checked_add(len)
-            .and_then(|end| end.checked_mul(4096))
-            .ok_or_else(malformed)?;
-        if len == 0
-            || line.contains("inline")
-            || line.contains("unknown_loc")
-            || line.contains("encoded")
-            || line.contains("unwritten")
-        {
-            return Err(malformed());
-        }
-        append_extent(&mut ranges, logical, physical, len);
-    }
-    if !report.contains(" extent found") && !report.contains(" extents found") {
-        return Err(malformed());
-    }
-    Ok(ranges)
+    crate::image::file_extents::read_many(&[path.to_owned()])?
+        .pop()
+        .ok_or_else(malformed)
 }
 
 fn append_extent(ranges: &mut Vec<(u64, u64, u64)>, logical: u64, physical: u64, len: u64) {
@@ -283,17 +275,26 @@ fn append_extent(ranges: &mut Vec<(u64, u64, u64)>, logical: u64, physical: u64,
     }
 }
 
-
-pub(super) fn verify_streams(root: &Path, device: &Path, streams: &crate::adapters::ntfs::streams::Plan) -> io::Result<()> {
-    if streams.streams.is_empty() { return Ok(()); }
+pub(super) fn verify_streams(
+    root: &Path,
+    device: &Path,
+    streams: &crate::adapters::ntfs::streams::Plan,
+) -> io::Result<()> {
+    if streams.streams.is_empty() {
+        return Ok(());
+    }
     let chunks = single_stripe_chunks(device)?;
     for stream in &streams.streams {
         let mut expected = Vec::new();
         for run in &stream.blocks.runs {
-            if let Some(disk) = run.disk_cluster { append_extent(&mut expected, run.logical_cluster, disk, run.clusters); }
+            if let Some(disk) = run.disk_cluster {
+                append_extent(&mut expected, run.logical_cluster, disk, run.clusters);
+            }
         }
         let actual = physical_extents(extents(&root.join(&stream.relative))?, &chunks)?;
-        if actual != expected { return Err(malformed()); }
+        if actual != expected {
+            return Err(malformed());
+        }
     }
     Ok(())
 }

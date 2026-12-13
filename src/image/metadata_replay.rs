@@ -110,7 +110,13 @@ pub fn prepare(disk: &File, geometry: Geometry, source: MetadataSource<'_>) -> i
 
     let mut changes = source.changes.to_vec();
     changes.sort_unstable_by_key(|change| change.destination_block);
-    for change in changes {
+    println!(
+        "Allocating recovery storage: {} records, {} index blocks, {} free-space runs.",
+        count,
+        index_blocks,
+        runs.len()
+    );
+    for (position, change) in changes.into_iter().enumerate() {
         source
             .image
             .read_exact_at(&mut buffer, byte_offset(change.image_block)?)?;
@@ -118,6 +124,9 @@ pub fn prepare(disk: &File, geometry: Geometry, source: MetadataSource<'_>) -> i
         index.extend_from_slice(&change.destination_block.to_le_bytes());
         index.extend_from_slice(&checksum(&buffer).to_le_bytes());
         index.extend_from_slice(&[0; 4]);
+        if position % 128 == 0 || position as u64 + 1 == count {
+            crate::engine::progress::work(position as u64 + 1, count, "Storing recovery records");
+        }
     }
     for chunk in index.chunks(BLOCK) {
         buffer.fill(0);
@@ -209,18 +218,50 @@ impl Ready {
         let mut data = Cursor::new(&self.runs);
         data.skip(offset)?;
         let mut buffer = [0; BLOCK];
-        for entry in &entries {
+        println!(
+            "Validating {} recovery records before any destination write.",
+            entries.len()
+        );
+        for (position, entry) in entries.iter().enumerate() {
             read_record(disk, data.next()?, entry, &mut buffer)?;
+            if position % 128 == 0 || position + 1 == entries.len() {
+                crate::engine::progress::work(
+                    position as u64 + 1,
+                    entries.len() as u64,
+                    "Validating recovery records",
+                );
+            }
         }
         let mut data = Cursor::new(&self.runs);
         data.skip(offset)?;
         let mut boot = None;
-        for entry in &entries {
+        println!(
+            "Publishing verified metadata: {} blocks ({} bytes).",
+            entries.len(),
+            entries.len() as u64 * CHUNK
+        );
+        for (position, entry) in entries.iter().enumerate() {
             read_record(disk, data.next()?, entry, &mut buffer)?;
             if entry.block == 0 {
                 boot = Some(buffer);
             } else {
                 disk.write_all_at(&buffer, byte_offset(entry.block)?)?;
+            }
+            if position % 128 == 0 || position + 1 == entries.len() {
+                crate::engine::progress::work(
+                    position as u64 + 1,
+                    entries.len() as u64,
+                    "Publishing metadata blocks",
+                );
+            }
+            if std::env::var("FSCONVERTER_TEST_ABORT_AFTER_REPLAY_BLOCKS")
+                .ok()
+                .and_then(|n| n.parse::<usize>().ok())
+                == Some(position + 1)
+            {
+                return Err(io::Error::other(
+                    "simulated interruption during metadata replay",
+                ));
             }
         }
         disk.sync_all()?;
@@ -236,7 +277,9 @@ impl Ready {
         disk: &File,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        println!("Checking completion before retiring recovery records.");
         verify()?;
+        println!("Destination verification passed; retiring recovery locator.");
         disk.write_all_at(&[0; BLOCK], byte_offset(self.geometry.anchor_block)?)?;
         disk.sync_all()
     }

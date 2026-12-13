@@ -17,6 +17,16 @@ pub(super) fn verify(
     payload: &BitSet,
     expected_changes: u64,
 ) -> io::Result<()> {
+    read(store, store_chunks, payload, expected_changes).map(|_| ())
+}
+
+pub(super) fn read(
+    store: &File,
+    store_chunks: u64,
+    payload: &BitSet,
+    expected_changes: u64,
+) -> io::Result<Vec<super::metadata_replay::Change>> {
+    let mut changes = Vec::new();
     let mut header = [0; HEADER.len()];
     store.read_exact_at(&mut header, 0)?;
     if header != HEADER {
@@ -33,7 +43,7 @@ pub(super) fn verify(
             let staged = u64::from_le_bytes(entry[8..].try_into().unwrap());
             if staged == 0 {
                 return if count == expected_changes {
-                    Ok(())
+                    Ok(changes)
                 } else {
                     Err(invalid("snapshot change count disagrees with the kernel"))
                 };
@@ -55,6 +65,10 @@ pub(super) fn verify(
             }
             source_seen.set(origin);
             store_seen.set(staged);
+            changes.push(super::metadata_replay::Change {
+                destination_block: origin,
+                image_block: staged,
+            });
             count += 1;
         }
     }

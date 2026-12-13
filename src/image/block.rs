@@ -49,7 +49,7 @@ impl Partition {
         Self::from_file(open_exclusive(path, OFlags::RDONLY)?)
     }
 
-    fn from_file(mut file: File) -> io::Result<Self> {
+    pub(super) fn from_file(mut file: File) -> io::Result<Self> {
         let sysfs = sysfs_path(file.metadata()?.rdev())?;
         if !sysfs.join("partition").try_exists()? {
             return Err(io::Error::new(

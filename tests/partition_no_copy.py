@@ -2,6 +2,7 @@
 """Check physical block identity and checker results across all six routes."""
 
 import argparse
+import json
 import os
 import re
 import tempfile
@@ -39,7 +40,7 @@ def exercise(binary, root):
         assert checksum(image) == before
 
         source_blocks = {
-            name: [int(block) for block in run("debugfs", "-R", f"blocks /{name}", device).split()]
+            name: [int(block) for block in run("debugfs", "-R", "blocks " + json.dumps("/" + name, ensure_ascii=False), device).split()]
             for name in files
         }
         gpt = run("sfdisk", "--dump", image)
@@ -59,7 +60,7 @@ def exercise(binary, root):
         assert run("sfdisk", "--dump", image) == gpt
         for name, data in files.items():
             assert run("debugfs", "-R", f"cat /{name}", device) == data
-            assert [int(block) for block in run("debugfs", "-R", f"blocks /{name}", device).split()] == source_blocks[name]
+            assert [int(block) for block in run("debugfs", "-R", "blocks " + json.dumps("/" + name, ensure_ascii=False), device).split()] == source_blocks[name]
     btrfs = root / "btrfs"
     btrfs.mkdir()
     with partition(btrfs, 512, partition_mib=384) as (image, device):
@@ -80,7 +81,11 @@ def exercise(binary, root):
 
 def blocks_for(device, fs, name, mount):
     if fs == "ext4":
-        return [int(block) for block in run("debugfs", "-R", f"blocks /{name}", device).split()]
+        # `blocks` includes extent-tree index blocks on fragmented files.
+        # Leaf extents describe payload only, in logical file order.
+        report = run("debugfs", "-R", "dump_extents -l " + json.dumps("/" + name, ensure_ascii=False), device)
+        rows = re.findall(rb"^\s*\d+/\s*\d+\s+\d+/\s*\d+\s+\d+\s*-\s*\d+\s+(\d+)\s*-\s*\d+\s+(\d+)(?:\s|$)", report, re.MULTILINE)
+        return [block for start, length in rows for block in range(int(start), int(start) + int(length))]
     if fs == "ntfs":
         rows = re.findall(rb"^\s*\d+\s+(\d+)\s+(\d+)\s*$",
                           run("ntfscluster", "-F", f"/{name}", device), re.MULTILINE)
@@ -103,7 +108,7 @@ def blocks_for(device, fs, name, mount):
     return result
 
 
-def six_routes(binary, root):
+def six_routes(binary, root, backend_flags=()):
     root.mkdir()
     tree = root / "tree"
     tree.mkdir()
@@ -124,7 +129,7 @@ def six_routes(binary, root):
         assert expected
         sequence = ("ext4", "ntfs", "btrfs", "ntfs", "ext4", "btrfs", "ext4")
         for source, target in zip(sequence, sequence[1:]):
-            run(binary, "convert", device, source, target, "--commit", "--allow-lossy-metadata")
+            run(binary, "convert", device, source, target, "--commit", "--allow-lossy-metadata", *backend_flags)
             if target == "ext4":
                 run("e2fsck", "-fn", device)
             elif target == "ntfs":

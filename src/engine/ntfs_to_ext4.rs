@@ -3,12 +3,11 @@
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::adapters::{ext4, ntfs, Filesystem};
 use crate::engine::btrfs::mount::DeviceMount;
 use crate::filesystems::ext4::BLOCK_SIZE;
-use crate::image::bitmap::BitSet;
 use crate::image::checks::{ntfs_volume_bytes, probe_ntfs_shutdown, read_label, NTFS_SECTOR};
 use crate::image::file_blocks::SourceBlocks;
 use crate::image::metadata_replay::Change;
@@ -42,12 +41,7 @@ pub(crate) fn stage_with_streams(
     let root = import.mount.path();
     // The read-only mount claims its device. Read the same unchanged NTFS
     // blocks through the distinct snapshot mapping before writing to it.
-    let mut blocks = ntfs::block_locations::read_tree_blocks_inner(
-        snapshot,
-        root,
-        crate::engine::mixed::enabled(),
-    )?;
-    let mut streams = ntfs::streams::Plan::read(snapshot, root, &mut blocks)?;
+    let (mut blocks, mut streams) = ntfs::scan_data_and_streams(snapshot, root)?;
     let free = ntfs::block_locations::read_free_clusters(snapshot)?;
     if free.len() != blocks.payload.len()
         || (0..free.len()).any(|block| free.get(block) && blocks.payload.get(block))
@@ -77,13 +71,14 @@ pub(crate) fn stage_with_streams(
     let template_path = scratch.path().join("ext4");
     ext4::extent_writer::build_with_streams(
         root,
-        &blocks,
+        &mut blocks,
         &template_path,
         size,
         &label,
         mapping.is_some() && final_ext4,
         final_ext4,
         &streams,
+        None,
     )?;
     let template = File::open(&template_path)?;
     let scan = ext4::open(&template, size)?.scan()?;
@@ -155,21 +150,7 @@ fn check_ntfs_snapshot(
     target.write_all_at(&[0; NTFS_SECTOR as usize], backup)
 }
 
-/// A full-size sparse ext4 metadata image plus the exact block changes needed
-/// to publish it. File payload is never copied: extents keep their disk
-/// locations and only metadata blocks are recorded for replay.
-pub(crate) struct StagedTemplate {
-    pub _scratch: tempfile::TempDir,
-    pub path: PathBuf,
-    pub size: u64,
-    pub payload: BitSet,
-    /// File blocks whose content must not be rewritten. Resident values that
-    /// have to be materialized are deliberately absent from this map.
-    pub protected: BitSet,
-    pub source_free: BitSet,
-    pub destination_free: BitSet,
-    pub changes: Vec<Change>,
-}
+pub(crate) use crate::image::staged_metadata::StagedTemplate;
 
 /// Build the metadata image for a free-block (redo) conversion. Unlike the
 /// snapshot path this never writes to the source; callers stage the returned
@@ -186,18 +167,20 @@ pub(crate) fn build_template(
     // separate linear view of the same partition.
     let import = ntfs::open_checked_import(mount_source, Filesystem::Ext4, None)?;
     let root = import.mount.path();
-    let mut blocks = ntfs::block_locations::read_tree_blocks_inner(
-        read_source,
-        root,
-        crate::engine::mixed::enabled(),
-    )?;
-    let mut streams = ntfs::streams::Plan::read(read_source, root, &mut blocks)?;
+    let (mut blocks, mut streams) = ntfs::scan_data_and_streams(read_source, root)?;
     let source_free = ntfs::block_locations::read_free_clusters(read_source)?;
     if streams.store.is_some() || !streams.streams.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "free-block staging does not support alternate data streams yet",
-        ));
+        drop(import);
+        return crate::image::metadata_capture::stage(
+            mount_source,
+            read_source,
+            Filesystem::Ntfs,
+            Filesystem::Ext4,
+            blocks.payload.len() * BLOCK_SIZE,
+            |source, snapshot| {
+                stage(source, snapshot, None, final_ext4).map(|blocks| blocks.payload)
+            },
+        );
     }
     if blocks.payload.len() == 0 || source_free.len() != blocks.payload.len() {
         return Err(io::Error::new(
@@ -218,7 +201,7 @@ pub(crate) fn build_template(
     // Resident values cannot stay in the MFT. Materialize them into a scratch
     // file so the template can carry their new bytes; those blocks become part
     // of the change list instead of being protected source payload.
-    let protected = blocks.payload.clone();
+    let original_payload = blocks.payload.clone();
     let materialized = scratch.path().join("resident");
     let resident_file = File::options()
         .read(true)
@@ -229,13 +212,46 @@ pub(crate) fn build_template(
     ntfs::resident::materialize(root, &resident_file, &mut blocks, &source_free, size)?;
     streams.materialize(&resident_file, &mut blocks, &source_free, size)?;
     let path = scratch.path().join("ext4");
+    // Ext4's metadata occupies fixed blocks. Any file payload that lands there
+    // is copied into common free space and its extent map is rewritten so the
+    // original data is not overwritten by the new filesystem.
+    let reader = File::open(read_source)?;
+    let mut reloc = ext4::extent_writer::Relocator::new(&reader, &source_free)
+        .with_materialized(&resident_file);
     ext4::extent_writer::build_with_streams(
-        root, &blocks, &path, size, &label, false, final_ext4, &streams,
+        root,
+        &mut blocks,
+        &path,
+        size,
+        &label,
+        false,
+        final_ext4,
+        &streams,
+        if crate::engine::mixed::enabled() {
+            Some(&mut reloc)
+        } else {
+            None
+        },
     )?;
+    if reloc.relocations.runs != 0 {
+        println!(
+            "Relocated {} bytes in {} runs out of ext4 metadata positions.",
+            reloc.relocations.bytes, reloc.relocations.runs
+        );
+    }
+    // Relocated source blocks no longer hold file data, so the redo log may
+    // overwrite them with ext4 metadata.
+    let mut protected = original_payload;
+    for range in reloc.relocations.moved_from.set_ranges() {
+        protected.clear_range(range.start, range.end - range.start);
+    }
     let template = File::options().read(true).write(true).open(&path)?;
     let mut buffer = vec![0; BLOCK_SIZE as usize];
     for block in 0..blocks.payload.len() {
-        if !blocks.payload.get(block) || protected.get(block) {
+        if !blocks.payload.get(block)
+            || protected.get(block)
+            || reloc.relocations.moved_to.get(block)
+        {
             continue;
         }
         // Newly materialized file data: copy it into the template so replay can

@@ -6,7 +6,7 @@ use crate::image::io::capture;
 use crate::metadata::streams::invalid;
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) fn read(
@@ -23,6 +23,43 @@ pub(crate) fn read(
         std::str::from_utf8(&output.stdout).map_err(|_| invalid())?,
         volume,
     )
+}
+/// Short-lived metadata reports shared by the unnamed-file and stream scans.
+/// Drop this reader before writing to the source snapshot. Keeping raw reports
+/// lets each caller independently validate runlists against its exact bounds.
+pub(crate) struct Reports {
+    device: PathBuf,
+    reports: HashMap<u64, String>,
+}
+impl Reports {
+    pub(crate) fn new(device: &Path) -> Self {
+        Self {
+            device: device.to_owned(),
+            reports: HashMap::new(),
+        }
+    }
+    pub(crate) fn read(
+        &mut self,
+        device: &Path,
+        inode: u64,
+        volume: u64,
+    ) -> io::Result<HashMap<String, FileBlocks>> {
+        if device != self.device {
+            return Err(invalid());
+        }
+        if !self.reports.contains_key(&inode) {
+            let output = capture(
+                Command::new("ntfsinfo")
+                    .args(["-v", "-i", &inode.to_string()])
+                    .arg(device),
+            )?;
+            self.reports.insert(
+                inode,
+                String::from_utf8(output.stdout).map_err(|_| invalid())?,
+            );
+        }
+        parse(&self.reports[&inode], volume)
+    }
 }
 fn field<'a>(attr: &'a str, key: &str) -> Option<&'a str> {
     attr.lines()

@@ -4,13 +4,14 @@
 //! reuses the same `SnapshotBackend` transaction phases: staging writes only to
 //! common free space plus a fixed locator in the reserved tail, publication
 //! replays the records into their destination blocks, and verification retires
-//! the locator. File payload never moves.
+//! the locator. Compatible payload stays in place; mixed-mode rewritten blocks
+//! are included in the same durable records.
 
 use std::fs::File;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::engine::ntfs_to_ext4::StagedTemplate;
+use super::staged_metadata::StagedTemplate;
 
 use super::bitmap::BitSet;
 use super::block::Partition;
@@ -25,7 +26,7 @@ const ANCHOR_FROM_END: u64 = 5;
 
 pub(crate) struct ReplayBackend<Stage, Verify> {
     partition: File,
-    source: PathBuf,
+    _claim: File,
     view: SourceView,
     transaction: Transaction,
     geometry: Geometry,
@@ -40,15 +41,34 @@ where
     Stage: FnMut(&Path, &Path) -> io::Result<StagedTemplate>,
     Verify: FnMut(&Path) -> io::Result<()>,
 {
-    /// The partition must be validated and offline. `source` is the same device
-    /// path; it is mounted read-only only while the metadata image is built.
+    /// The partition must be validated and offline. Independent source views
+    /// allow native readers to mount without claiming each other's device.
     pub fn claim(
         partition: &Partition,
-        source: PathBuf,
         transaction: Transaction,
+        recovering: bool,
         stage: Stage,
         verify: Verify,
     ) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let claim =
+            File::open(super::block::sysfs_path(partition.file.metadata()?.rdev())?.join("dev"))?;
+        claim.try_lock()?;
+        if !recovering {
+            let checked = super::partition_preflight::check_free_block_partition(
+                partition,
+                transaction.source,
+                transaction.destination,
+            )?;
+            if checked != transaction.layout {
+                return Err(invalid(
+                    "filesystem geometry changed before taking the conversion lock",
+                ));
+            }
+            if has_anchor(partition)? {
+                clear_anchor(partition)?;
+            }
+        }
         let bytes = partition.bytes;
         let filesystem_bytes = transaction.layout.filesystem_bytes();
         if filesystem_bytes == 0 || filesystem_bytes % CHUNK != 0 || filesystem_bytes >= bytes {
@@ -87,7 +107,7 @@ where
         let ready = metadata_replay::open(&partition, geometry)?;
         Ok(Self {
             partition,
-            source,
+            _claim: claim,
             view,
             transaction,
             geometry,
@@ -136,6 +156,11 @@ where
         let source_free = extend(&staged.source_free, self.geometry.partition_blocks);
         let destination_free = extend(&staged.destination_free, self.geometry.partition_blocks);
         let protected = extend(&staged.protected, self.geometry.partition_blocks);
+        crate::engine::progress::report(crate::engine::progress::Stage::Verify);
+        println!(
+            "Allocating durable recovery data from common free blocks: {} verified changes.",
+            staged.changes.len()
+        );
         let image = File::open(&staged.path)?;
         let ready = metadata_replay::prepare(
             &self.partition,
@@ -169,12 +194,27 @@ where
 
     fn verify_destination(&mut self, transaction: Transaction) -> io::Result<()> {
         self.check(transaction)?;
-        let verify = &mut self.verify;
-        let source = self.source.clone();
+        (self.verify)(self.view.mount_path())
+    }
+
+    fn finalize(&mut self, transaction: Transaction) -> io::Result<()> {
+        self.check(transaction)?;
         self.ready
             .as_ref()
             .ok_or_else(|| invalid("free-block staging is missing"))?
-            .retire_after_verification(&self.partition, || verify(&source))
+            .retire_after_verification(&self.partition, || {
+                let journal = super::partition_journal::Journal::new(
+                    &self.partition,
+                    self.geometry.partition_blocks * CHUNK,
+                    self.geometry.partition_id,
+                )?;
+                if journal.inspect()? != super::partition_journal::Recovery::Complete(transaction) {
+                    return Err(invalid(
+                        "recovery data cannot be retired before durable completion",
+                    ));
+                }
+                Ok(())
+            })
     }
 
     fn discard_staging(&mut self, transaction: Transaction) -> io::Result<()> {

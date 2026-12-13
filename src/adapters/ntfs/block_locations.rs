@@ -56,6 +56,16 @@ pub(crate) fn read_tree_blocks_inner(
     root: &Path,
     rewrite_resident: bool,
 ) -> io::Result<SourceBlocks> {
+    let mut reports = super::data_attributes::Reports::new(device);
+    read_tree_blocks_cached(device, root, rewrite_resident, &mut reports)
+}
+
+pub(crate) fn read_tree_blocks_cached(
+    device: &Path,
+    root: &Path,
+    rewrite_resident: bool,
+    reports: &mut super::data_attributes::Reports,
+) -> io::Result<SourceBlocks> {
     let mut boot = [0; NTFS_SECTOR as usize];
     File::open(device)?.read_exact_at(&mut boot, 0)?;
     let bytes = ntfs_volume_bytes(&boot)?;
@@ -85,8 +95,15 @@ pub(crate) fn read_tree_blocks_inner(
             if files.contains_key(&inode) {
                 continue;
             }
-            let blocks = read_file_blocks_inner(device, inode, volume_clusters, rewrite_resident)
-                .map_err(|err| io::Error::new(err.kind(), format!("{path:?}: {err}")))?;
+            let blocks = if rewrite_resident {
+                reports
+                    .read(device, inode, volume_clusters)?
+                    .remove("")
+                    .ok_or_else(invalid)
+            } else {
+                read_file_blocks_inner(device, inode, volume_clusters, false)
+            }
+            .map_err(|err| io::Error::new(err.kind(), format!("{path:?}: {err}")))?;
             if blocks.bytes != metadata.len() {
                 return Err(invalid());
             }
@@ -119,7 +136,9 @@ fn read_file_blocks_inner(
     rewrite_resident: bool,
 ) -> io::Result<FileBlocks> {
     if rewrite_resident {
-        return super::data_attributes::read(device, inode, volume_clusters)?.remove("").ok_or_else(invalid);
+        return super::data_attributes::read(device, inode, volume_clusters)?
+            .remove("")
+            .ok_or_else(invalid);
     }
     let inode = inode.to_string();
     let info = capture(Command::new("ntfsinfo").args(["-i", &inode]).arg(device))?;

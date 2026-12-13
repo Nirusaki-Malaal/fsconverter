@@ -95,6 +95,7 @@ def shrunk_volume(root):
         # ntfsresize leaves the volume flagged for checking; a clean shutdown
         # after a check clears the dirty flag and synchronises the alternate.
         run("ntfsfix", "-d", device)
+        run("udevadm", "settle", "--timeout=15")
 
         before = {name: ntfs_blocks(device, name) for name in files}
         # The resident file has no data clusters of its own.

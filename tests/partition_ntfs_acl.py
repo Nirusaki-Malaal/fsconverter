@@ -82,7 +82,7 @@ def seed(root, mount, mapping):
         run("fusermount3", "-u", mount)
 
 
-def exercise(root, binary):
+def exercise(root, binary, backend_flags=()):
     mapping = root / "UserMapping"
     incomplete = root / "IncompleteMapping"
     write_mapping(mapping)
@@ -94,7 +94,7 @@ def exercise(root, binary):
     for destination in ("ext4", "btrfs"):
         fixture = root / destination
         fixture.mkdir()
-        flags = ("--allow-lossy-metadata", "--ntfs-user-map", mapping)
+        flags = ("--allow-lossy-metadata", "--ntfs-user-map", mapping, *backend_flags)
         with partition(fixture, 512, 640) as (disk, device):
             if Path("/run/udev/control").exists():
                 run("udevadm", "wait", "--timeout=15", device)
@@ -102,8 +102,8 @@ def exercise(root, binary):
             table = run("sfdisk", "--dump", disk)
             before = source_prefix(disk)
             command = (binary, "convert", device, "ntfs", destination, "--commit")
-            expect_error(*command, "--ntfs-user-map", mapping, message=b"accept the projection")
-            expect_error(*command, "--allow-lossy-metadata", "--ntfs-user-map", incomplete,
+            expect_error(*command, *backend_flags, "--ntfs-user-map", mapping, message=b"accept the projection")
+            expect_error(*command, *backend_flags, "--allow-lossy-metadata", "--ntfs-user-map", incomplete,
                          message=b"unmapped Windows SID")
             assert b"Staging discarded" in run(binary, "recover", device)
             assert source_prefix(disk) == before
@@ -132,7 +132,7 @@ def exercise(root, binary):
             assert run("sfdisk", "--dump", disk) == table
             print(f"NTFS to {destination}: mapped IDs, ACLs, original descriptors and hard link verified")
 
-    flags = ("--allow-lossy-metadata", "--ntfs-user-map", mapping)
+    flags = ("--allow-lossy-metadata", "--ntfs-user-map", mapping, *backend_flags)
     run("ntfs-3g", "-o", f"acl,usermapping={mapping},streams_interface=xattr", volume, mount)
     try:
         for (relative, name), value in STREAMS.items():

@@ -134,32 +134,16 @@ pub(super) fn convert_open_partition(
         &partition.file,
         tx,
         |view: &Path, snapshot: &Path| {
-            if route == Route::NtfsToExt4 {
-                return crate::engine::ntfs_to_ext4::stage(view, snapshot, mapping, true)
-                    .map(|blocks| blocks.payload);
-            }
-            if route == Route::NtfsToBtrfs {
-                return crate::engine::btrfs::stage_from_ntfs(view, snapshot, mapping);
-            }
-            if route == Route::BtrfsToExt4 {
-                return crate::engine::btrfs::stage_to_ext4(view, snapshot);
-            }
-            if route == Route::BtrfsToNtfs {
-                return crate::engine::btrfs::stage_to_ntfs(
-                    view,
-                    snapshot,
-                    start_sector,
-                    allow_metadata_loss,
-                );
-            }
-            let payload =
-                protected_ext4_payload(&File::open(view)?, layout, route, allow_metadata_loss)?;
-            if route == Route::Ext4ToBtrfs {
-                crate::engine::btrfs::stage_ext4_partition(view, snapshot)?;
-            } else {
-                ntfs_engine::stage_partition(view, snapshot, start_sector, allow_metadata_loss)?;
-            }
-            Ok(payload)
+            stage_route(
+                view,
+                snapshot,
+                source,
+                destination,
+                allow_metadata_loss,
+                mapping,
+                start_sector,
+                layout,
+            )
         },
         |path: &Path| verify_destination(&partition, tx, path),
     )?;
@@ -177,6 +161,38 @@ pub(super) fn convert_open_partition(
     backend.close()
 }
 
+fn stage_route(
+    view: &Path,
+    snapshot: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    allow_metadata_loss: bool,
+    mapping: Option<&crate::adapters::ntfs::permissions::Mapping>,
+    start_sector: u64,
+    layout: super::partition_journal::Layout,
+) -> io::Result<super::bitmap::BitSet> {
+    let route = Route::between(source, destination)?;
+    match route {
+        Route::NtfsToExt4 => crate::engine::ntfs_to_ext4::stage(view, snapshot, mapping, true)
+            .map(|blocks| blocks.payload),
+        Route::NtfsToBtrfs => crate::engine::btrfs::stage_from_ntfs(view, snapshot, mapping),
+        Route::BtrfsToExt4 => crate::engine::btrfs::stage_to_ext4(view, snapshot),
+        Route::BtrfsToNtfs => {
+            crate::engine::btrfs::stage_to_ntfs(view, snapshot, start_sector, allow_metadata_loss)
+        }
+        Route::Ext4ToBtrfs | Route::Ext4ToNtfs => {
+            let protected =
+                protected_ext4_payload(&File::open(view)?, layout, route, allow_metadata_loss)?;
+            if route == Route::Ext4ToBtrfs {
+                crate::engine::btrfs::stage_ext4_partition(view, snapshot)?;
+            } else {
+                ntfs_engine::stage_partition(view, snapshot, start_sector, allow_metadata_loss)?;
+            }
+            Ok(protected)
+        }
+    }
+}
+
 /// Stage NTFS to ext4 as redo records in blocks free in both layouts. This
 /// avoids the contiguous snapshot tail; only a small journal/anchor tail is
 /// needed. File payload keeps its original disk locations.
@@ -186,16 +202,39 @@ pub fn convert_free_block(
     destination: Filesystem,
     allow_metadata_loss: bool,
 ) -> io::Result<()> {
-    let route = Route::between(source, destination)?;
-    if route != Route::NtfsToExt4 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "--free-block currently supports only NTFS to ext4",
-        ));
-    }
-    validate_consent(route, allow_metadata_loss)?;
+    convert_free_block_identified(path, source, destination, allow_metadata_loss, None)
+}
 
+pub fn convert_free_block_identified(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    allow_metadata_loss: bool,
+    expected_uuid: Option<&str>,
+) -> io::Result<()> {
+    convert_free_block_with_ntfs_mapping(
+        path,
+        source,
+        destination,
+        allow_metadata_loss,
+        expected_uuid,
+        None,
+    )
+}
+
+pub fn convert_free_block_with_ntfs_mapping(
+    path: &Path,
+    source: Filesystem,
+    destination: Filesystem,
+    allow_metadata_loss: bool,
+    expected_uuid: Option<&str>,
+    mapping_path: Option<&Path>,
+) -> io::Result<()> {
+    let route = Route::between(source, destination)?;
+    let mapping = check_conversion_options(source, destination, allow_metadata_loss, mapping_path)?;
+    report(Stage::Check);
     let partition = Partition::open(path)?;
+    partition.verify_uuid(expected_uuid)?;
     let layout =
         super::partition_preflight::check_free_block_partition(&partition, source, destination)?;
     let mut operation_id = [0; 16];
@@ -209,18 +248,41 @@ pub fn convert_free_block(
     };
     report(Stage::Prepare);
     let partition = partition.into_writable()?;
-    // A completed free-block conversion may leave its locator behind if the
-    // journal was committed but retirement was interrupted. The journal above
-    // proved nothing is pending, so the stale locator can be dropped.
-    if free_block_backend::has_anchor(&partition)? {
-        free_block_backend::clear_anchor(&partition)?;
-    }
+    let start_sector = if destination == Filesystem::Ntfs {
+        partition.ntfs_start_sector()?
+    } else {
+        0
+    };
     let verify_file = partition.file.try_clone()?;
     let mut backend = ReplayBackend::claim(
         &partition,
-        path.to_path_buf(),
         tx,
-        |mount: &Path, read: &Path| crate::engine::ntfs_to_ext4::build_template(mount, read, true),
+        false,
+        |mount: &Path, read: &Path| {
+            report(Stage::Convert);
+            if route == Route::NtfsToExt4 && mapping.is_none() {
+                return crate::engine::ntfs_to_ext4::build_template(mount, read, true);
+            }
+            super::metadata_capture::stage(
+                mount,
+                read,
+                source,
+                destination,
+                layout.filesystem_bytes(),
+                |view, snapshot| {
+                    stage_route(
+                        view,
+                        snapshot,
+                        source,
+                        destination,
+                        allow_metadata_loss,
+                        mapping.as_ref(),
+                        start_sector,
+                        layout,
+                    )
+                },
+            )
+        },
         move |bounded: &Path| verify_free_block(&verify_file, tx, bounded),
     )?;
     let journal = Journal::new(&partition.file, partition.bytes, partition.id)?;
@@ -242,7 +304,13 @@ fn verify_free_block(file: &File, tx: Transaction, bounded: &Path) -> io::Result
             "raw partition does not contain the expected destination",
         ));
     }
-    tx.destination.check(bounded)
+    capture(Command::new("blockdev").arg("--flushbufs").arg(bounded))?;
+    let partition = Partition {
+        file: file.try_clone()?,
+        bytes: tx.layout.partition_bytes(),
+        id: tx.partition_id,
+    };
+    verify_destination(&partition, tx, bounded)
 }
 
 /// Validate the mapping syntax and consent without touching a partition.
@@ -325,8 +393,8 @@ pub fn recover_identified(path: &Path, expected_uuid: Option<&str>) -> io::Resul
         let verify_file = partition.file.try_clone()?;
         let mut backend = ReplayBackend::claim(
             &partition,
-            path.to_path_buf(),
             tx,
+            true,
             |_: &Path, _: &Path| Err(io::Error::other("recovery cannot stage a new conversion")),
             move |bounded: &Path| verify_free_block(&verify_file, tx, bounded),
         )?;

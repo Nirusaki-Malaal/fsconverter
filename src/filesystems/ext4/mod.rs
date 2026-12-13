@@ -529,7 +529,12 @@ impl<'a> Ext4Reader<'a> {
         Ok(raw)
     }
 
-    fn build_ext4_free_map(&self, dev_clusters: u64) -> io::Result<BitSet> {
+    /// Physical allocation with metadata protected, without destination boot reservations.
+    pub(crate) fn physical_free_map(&self) -> io::Result<BitSet> {
+        self.build_ext4_free_map(self.dev_bytes / BLOCK_SIZE, false)
+    }
+
+    fn build_ext4_free_map(&self, dev_clusters: u64, reserve_boot: bool) -> io::Result<BitSet> {
         let mut free_map = BitSet::new(dev_clusters);
         let mut bmp_blk = [0u8; 4096];
 
@@ -576,10 +581,12 @@ impl<'a> Ext4Reader<'a> {
         }
 
         // Never allocate clusters 0, 1 ($Boot) or dev_clusters - 1 (Backup $Boot)
-        free_map.clear(0);
-        free_map.clear(1);
-        if dev_clusters > 0 {
-            free_map.clear(dev_clusters - 1);
+        if reserve_boot {
+            free_map.clear(0);
+            free_map.clear(1);
+            if dev_clusters > 0 {
+                free_map.clear(dev_clusters - 1);
+            }
         }
 
         // Extra paranoia: protect every group's bitmaps & inode tables even if a bitmap bit were off
@@ -942,7 +949,7 @@ impl<'a> Ext4Reader<'a> {
     /// Check file type and length without reading any payload bytes.
     pub(crate) fn scan_file_size(&self, inode: u32) -> io::Result<u64> {
         let raw = self.read_inode_raw(inode)?;
-        Ok(u64::from(u32_le(&raw,4)) | (u64::from(u32_le(&raw,0x6c)) << 32))
+        Ok(u64::from(u32_le(&raw, 4)) | (u64::from(u32_le(&raw, 0x6c)) << 32))
     }
 
     pub fn verify_regular_file_size(&self, inode: u32, source_size: u64) -> io::Result<()> {
@@ -1004,7 +1011,7 @@ impl<'a> Ext4Reader<'a> {
 
     pub fn scan(&self) -> io::Result<Ext4ScanResult> {
         let dev_clusters = self.dev_bytes / BLOCK_SIZE;
-        let ext4_free_map = self.build_ext4_free_map(dev_clusters)?;
+        let ext4_free_map = self.build_ext4_free_map(dev_clusters, true)?;
         let mut data_map = BitSet::new(dev_clusters);
         let mut nodes: HashMap<u32, FsNode> = HashMap::new();
         let mut visited: HashSet<u32> = HashSet::new();

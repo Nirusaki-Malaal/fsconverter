@@ -61,5 +61,21 @@ pub fn export_label<'a>(requested: &'a str, source: &'a str) -> &'a str {
     }
 }
 
-pub(crate) mod resident;
 mod data_attributes;
+pub(crate) mod resident;
+/// Bind unnamed data and ADS from one immutable metadata-read phase.
+/// Reports are dropped here before callers can write to a staging snapshot.
+pub(crate) fn scan_data_and_streams(
+    device: &std::path::Path,
+    root: &std::path::Path,
+) -> std::io::Result<(crate::image::file_blocks::SourceBlocks, streams::Plan)> {
+    let mut reports = data_attributes::Reports::new(device);
+    let mut blocks = block_locations::read_tree_blocks_cached(
+        device,
+        root,
+        crate::engine::mixed::enabled(),
+        &mut reports,
+    )?;
+    let streams = streams::Plan::read_cached(device, root, &mut blocks, &mut reports)?;
+    Ok((blocks, streams))
+}

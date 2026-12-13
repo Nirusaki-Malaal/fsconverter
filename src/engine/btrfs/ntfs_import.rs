@@ -52,6 +52,9 @@ pub(crate) fn stage(
         )
     })?;
     conversion::verify_file_tree_with_store(root, converted.path(), streams.store.as_deref())?;
+    // Native conversion creates a new Btrfs root inode. Restore association
+    // tags explicitly, including root-directory stream ownership.
+    streams.tag(converted.path())?;
     streams.verify(&std::fs::File::open(snapshot)?, converted.path())?;
     block_locations::verify_streams(converted.path(), snapshot, &streams)?;
     block_locations::verify_bound_tree(root, converted.path(), snapshot, &blocks)?;

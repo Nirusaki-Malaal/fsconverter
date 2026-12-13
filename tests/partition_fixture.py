@@ -10,7 +10,7 @@ from pathlib import Path
 def run(*args, **kwargs):
     result = subprocess.run(args, capture_output=True, **kwargs)
     if result.returncode != 0:
-        raise RuntimeError(f"{args} exited {result.returncode}\n{result.stderr.decode(errors='replace')}")
+        raise RuntimeError(f"{args} exited {result.returncode}\n{result.stdout.decode(errors='replace')[-8000:]}\n{result.stderr.decode(errors='replace')}")
     return result.stdout
 
 

@@ -50,14 +50,35 @@ impl BitSet {
     }
 
     pub fn set_range(&mut self, start: u64, count: u64) {
-        for i in start..start.saturating_add(count).min(self.len) {
-            self.set(i);
-        }
+        self.update_range(start, count, true);
     }
 
     pub fn clear_range(&mut self, start: u64, count: u64) {
-        for i in start..start.saturating_add(count).min(self.len) {
-            self.clear(i);
+        self.update_range(start, count, false);
+    }
+
+    fn update_range(&mut self, start: u64, count: u64, set: bool) {
+        let end = start.saturating_add(count).min(self.len);
+        if start >= end {
+            return;
+        }
+        let first = (start / 64) as usize;
+        let last = ((end - 1) / 64) as usize;
+        let left = u64::MAX << (start % 64);
+        let right = u64::MAX >> (63 - (end - 1) % 64);
+        let apply = |word: &mut u64, mask: u64| {
+            if set {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+        };
+        if first == last {
+            apply(&mut self.words[first], left & right);
+        } else {
+            apply(&mut self.words[first], left);
+            self.words[first + 1..last].fill(if set { u64::MAX } else { 0 });
+            apply(&mut self.words[last], right);
         }
     }
 
@@ -236,5 +257,56 @@ impl BitSet {
             *b = 0xFF;
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    #[test]
+    fn word_operations_match_independent_bit_reference_at_boundaries() {
+        for length in [0, 1, 63, 64, 65, 127, 128, 129, 4097] {
+            let mut bits = BitSet::new(length);
+            let mut expected = vec![false; length as usize];
+            let mut seed = 7u64;
+            for operation in 0..250 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let start = if operation % 31 == 0 {
+                    u64::MAX
+                } else {
+                    seed % (length + 65)
+                };
+                let count = if operation % 17 == 0 {
+                    u64::MAX
+                } else {
+                    seed.rotate_left(19) % (length + 65)
+                };
+                let set = operation % 3 != 0;
+                if set {
+                    bits.set_range(start, count);
+                } else {
+                    bits.clear_range(start, count);
+                }
+                for index in start..start.saturating_add(count).min(length) {
+                    expected[index as usize] = set;
+                }
+                assert_eq!(
+                    bits.count_ones(),
+                    expected.iter().filter(|&&value| value).count() as u64
+                );
+                for (index, &value) in expected.iter().enumerate() {
+                    assert_eq!(bits.get(index as u64), value);
+                }
+                let ranges: Vec<_> = bits.set_ranges().flat_map(|range| range).collect();
+                assert_eq!(
+                    ranges,
+                    expected
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &value)| value.then_some(i as u64))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
     }
 }

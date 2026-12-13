@@ -17,3 +17,11 @@ pub mod partition_preflight;
 pub mod partition_snapshot;
 pub mod partition_transaction;
 mod snapshot_changes;
+
+pub mod partition_prepare;
+
+pub(crate) mod staged_metadata;
+pub(crate) mod metadata_capture;
+pub(crate) mod allocation;
+
+pub(crate) mod file_extents;

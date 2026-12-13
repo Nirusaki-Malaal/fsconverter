@@ -2,6 +2,7 @@ use std::io;
 use std::process::{Command, Output};
 
 pub fn run_tool(command: &mut Command) -> io::Result<()> {
+    crate::engine::progress::command(command);
     let name = command.get_program().to_string_lossy().into_owned();
     let status = command
         .status()
@@ -13,6 +14,7 @@ pub fn run_tool(command: &mut Command) -> io::Result<()> {
 }
 
 pub fn capture(command: &mut Command) -> io::Result<Output> {
+    crate::engine::progress::command(command);
     let result = command.env("LC_ALL", "C").output().map_err(|err| {
         io::Error::new(
             err.kind(),

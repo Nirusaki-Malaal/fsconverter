@@ -22,6 +22,11 @@ pub trait SnapshotBackend {
 
     /// Drop any partial staging. This must be safe to retry after interruption.
     fn discard_staging(&mut self, transaction: Transaction) -> io::Result<()>;
+
+    /// Retire recovery storage only after completion is durably recorded.
+    fn finalize(&mut self, _transaction: Transaction) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Begin a transaction after the backend has validated the device and reserved space.
@@ -72,7 +77,18 @@ fn finish_merge(
     report(Stage::Publish);
     backend.merge(transaction)?;
     backend.verify_destination(transaction)?;
-    journal.record_complete(transaction)
+    if std::env::var_os("FSCONVERTER_TEST_ABORT_AFTER_VERIFY").is_some() {
+        return Err(io::Error::other(
+            "simulated interruption after destination verification",
+        ));
+    }
+    journal.record_complete(transaction)?;
+    if std::env::var_os("FSCONVERTER_TEST_ABORT_AFTER_COMMIT").is_some() {
+        return Err(io::Error::other(
+            "simulated interruption after durable completion",
+        ));
+    }
+    backend.finalize(transaction)
 }
 
 #[cfg(test)]
@@ -131,6 +147,47 @@ mod tests {
             destination: Filesystem::Btrfs,
         };
         (file, transaction)
+    }
+
+    #[test]
+    fn cleanup_observes_durable_completion_and_can_fail_without_losing_it() {
+        struct Probe<'a> {
+            journal: &'a Journal<'a>,
+            finalized: bool,
+        }
+        impl SnapshotBackend for Probe<'_> {
+            fn stage_verified(&mut self, _: Transaction) -> io::Result<()> {
+                Ok(())
+            }
+            fn merge(&mut self, _: Transaction) -> io::Result<()> {
+                Ok(())
+            }
+            fn verify_destination(&mut self, tx: Transaction) -> io::Result<()> {
+                assert_eq!(self.journal.inspect()?, Recovery::ResumeMerge(tx));
+                Ok(())
+            }
+            fn discard_staging(&mut self, _: Transaction) -> io::Result<()> {
+                Ok(())
+            }
+            fn finalize(&mut self, tx: Transaction) -> io::Result<()> {
+                assert_eq!(self.journal.inspect()?, Recovery::Complete(tx));
+                self.finalized = true;
+                Err(io::Error::other("interrupted cleanup"))
+            }
+        }
+        let (file, tx) = fixture();
+        let journal = Journal::new(&file, SIZE, PARTITION_ID).unwrap();
+        let mut probe = Probe {
+            journal: &journal,
+            finalized: false,
+        };
+        assert!(convert(&journal, &mut probe, tx).is_err());
+        assert!(probe.finalized);
+        assert_eq!(journal.inspect().unwrap(), Recovery::Complete(tx));
+        assert_eq!(
+            recover(&journal, &mut probe).unwrap(),
+            RecoveryOutcome::NothingPending
+        );
     }
 
     #[test]

@@ -226,7 +226,7 @@ where
     }
 }
 
-fn snapshot_usage(status: &str, target: &str) -> io::Result<u64> {
+pub(super) fn snapshot_usage(status: &str, target: &str) -> io::Result<u64> {
     let fields: Vec<_> = status.split_whitespace().collect();
     let [start, length, actual_target, usage, metadata] = fields.as_slice() else {
         return Err(invalid(format!(
@@ -251,7 +251,7 @@ fn snapshot_usage(status: &str, target: &str) -> io::Result<u64> {
     Err(invalid(format!("unexpected snapshot status: {status}")))
 }
 
-struct Mapping {
+pub(super) struct Mapping {
     _directory: tempfile::TempDir,
     name: String,
     path: PathBuf,
@@ -259,11 +259,11 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn create(name: String, table: &str) -> io::Result<Self> {
+    pub(super) fn create(name: String, table: &str) -> io::Result<Self> {
         Self::open(name, table, false)
     }
 
-    fn create_readonly(name: String, table: &str) -> io::Result<Self> {
+    pub(super) fn create_readonly(name: String, table: &str) -> io::Result<Self> {
         Self::open(name, table, true)
     }
 
@@ -312,16 +312,16 @@ impl Mapping {
         Ok(mapping)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn status(&self) -> io::Result<String> {
+    pub(super) fn status(&self) -> io::Result<String> {
         let result = capture(Command::new("dmsetup").args(["status", &self.name]))?;
         String::from_utf8(result.stdout).map_err(|err| invalid(err.to_string()))
     }
 
-    fn close(&mut self) -> io::Result<()> {
+    pub(super) fn close(&mut self) -> io::Result<()> {
         if self.active {
             capture(Command::new("dmsetup").args([
                 "remove",

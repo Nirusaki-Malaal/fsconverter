@@ -31,3 +31,20 @@ pub(crate) fn report(stage: Stage) {
         eprintln!("FSCONVERTER_STAGE {name}");
     }
 }
+
+/// Real operation counts for the GUI's per-stage progress and verbose log.
+pub(crate) fn work(done: u64, total: u64, description: &str) {
+    if total != 0 && done <= total && ENABLED.get() {
+        eprintln!("FSCONVERTER_PROGRESS {done} {total} {description}");
+    }
+}
+
+pub(crate) fn command(command: &std::process::Command) {
+    if ENABLED.get() {
+        println!(
+            "Running {:?} {:?}",
+            command.get_program(),
+            command.get_args().collect::<Vec<_>>()
+        );
+    }
+}

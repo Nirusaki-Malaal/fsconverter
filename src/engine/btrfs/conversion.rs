@@ -26,6 +26,9 @@ fn check_native_recovery_name(root: &Path) -> io::Result<()> {
 pub(super) fn run_native_conversion(target: &Path, label: &str) -> io::Result<()> {
     let mut convert = Command::new("btrfs-convert");
     convert.args(["--no-progress", "--no-inline"]);
+    if !crate::engine::verification::btrfs_data_checksums_enabled() {
+        convert.arg("--no-datasum");
+    }
     if !label.is_empty() {
         convert.arg("--label").arg(label);
     }
@@ -140,17 +143,31 @@ pub(super) fn verify_file_tree(source: &Path, destination: &Path) -> io::Result<
     verify(source, destination, &["-rlH"])
 }
 
-pub(super) fn verify_file_tree_with_store(source: &Path, destination: &Path, store: Option<&str>) -> io::Result<()> {
+pub(super) fn verify_file_tree_with_store(
+    source: &Path,
+    destination: &Path,
+    store: Option<&str>,
+) -> io::Result<()> {
     verify_with_store(source, destination, &["-rlH"], store)
 }
 fn verify(source: &Path, destination: &Path, options: &[&str]) -> io::Result<()> {
     verify_with_store(source, destination, options, None)
 }
-fn verify_with_store(source: &Path, destination: &Path, options: &[&str], store: Option<&str>) -> io::Result<()> {
+fn verify_with_store(
+    source: &Path,
+    destination: &Path,
+    options: &[&str],
+    store: Option<&str>,
+) -> io::Result<()> {
     let mut command = Command::new("rsync");
     if let Some(store) = store {
         let mut escaped = String::new();
-        for ch in store.chars() { if matches!(ch,'\\' | '*' | '?' | '[') { escaped.push('\\'); } escaped.push(ch); }
+        for ch in store.chars() {
+            if matches!(ch, '\\' | '*' | '?' | '[') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
         command.arg(format!("--exclude=/{escaped}/***"));
     }
     if crate::engine::verification::content_enabled() {

@@ -258,7 +258,7 @@ fn check_ntfs_free_block(partition: &Partition) -> io::Result<Layout> {
                 "invalid aligned NTFS volume size",
             )
         })?;
-    if partition.bytes.saturating_sub(bounded) < JOURNAL_BYTES + 2 * CHUNK {
+    if partition.bytes.saturating_sub(bounded) < JOURNAL_BYTES + 3 * CHUNK {
         return Err(io::Error::new(
             io::ErrorKind::StorageFull,
             "NTFS leaves no usable journal and locator space in the partition tail",
@@ -286,14 +286,12 @@ pub(super) fn check_free_block_partition(
     source: Filesystem,
     destination: Filesystem,
 ) -> io::Result<Layout> {
-    if Route::between(source, destination)? != Route::NtfsToExt4 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "--free-block currently supports only NTFS to ext4",
-        ));
+    Route::between(source,destination)?;
+    if source==Filesystem::Ntfs {
+        check_available(partition,source)?;
+        return check_ntfs_free_block(partition);
     }
-    check_available(partition, source)?;
-    check_ntfs_free_block(partition)
+    check_partition(partition,source,destination)
 }
 
 pub(super) fn ntfs_checked_bytes(

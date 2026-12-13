@@ -30,12 +30,12 @@ pub(crate) fn stage(source: &Path, snapshot: &Path) -> io::Result<BitSet> {
     timestamps::preflight(root, Filesystem::Ext4)?;
     let mut target = File::options().read(true).write(true).open(snapshot)?;
     let size = target.seek(SeekFrom::End(0))?;
-    let blocks = block_locations::read_tree_blocks(root, source, size)?;
+    let mut blocks = block_locations::read_tree_blocks(root, source, size)?;
     let scratch = tempfile::Builder::new()
         .prefix("fsconverter-ext4-metadata-")
         .tempdir()?;
     let template_path = scratch.path().join("ext4");
-    ext4::extent_writer::build(root, &blocks, &template_path, size, &label, true, true)?;
+    ext4::extent_writer::build(root, &mut blocks, &template_path, size, &label, true, true)?;
     let template = File::open(template_path)?;
     let scan = ext4::open(&template, size)?.scan()?;
     for offset in [64 << 10, 64 << 20, 256 << 30] {

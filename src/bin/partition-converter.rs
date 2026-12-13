@@ -20,7 +20,7 @@ Conversion requires an offline GPT partition with room for metadata recovery.
 --allow-lossy-metadata permits the route's documented permission and metadata replacements.
 --allow-data-rewrite enables resident NTFS files and reversible alternate-stream translation.
 Nonresident stream blocks are reused. Resident values require free clusters.
---free-block stages NTFS to ext4 as redo records in blocks free in both layouts.
+--free-block stages any supported route as redo records in blocks free in both layouts.
 Other unsupported layouts are refused. Rewriting is disabled by default.";
 
 fn usage() -> io::Error {
@@ -93,11 +93,13 @@ fn run() -> io::Result<()> {
             let destination = filesystem(destination)?;
             refuse_retired_mode(allow_shrink, source, destination)?;
             if free_block {
-                if mapping.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "--free-block does not support --ntfs-user-map yet",
-                    ));
+                if let Some(mapping) = mapping {
+                    partition_conversion::check_ntfs_mapping(
+                        source,
+                        destination,
+                        allow_loss,
+                        mapping,
+                    )?;
                 }
                 let layout = partition_preflight::check_free_block(
                     Path::new(path),
@@ -111,13 +113,15 @@ fn run() -> io::Result<()> {
             if let Some(path) = mapping {
                 partition_conversion::check_ntfs_mapping(source, destination, allow_loss, path)?;
             }
-            let layout = ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || partition_preflight::inspect_with_consent(
-                Path::new(path),
-                source,
-                destination,
-                None,
-                allow_loss,
-            ))?;
+            let layout = ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
+                partition_preflight::inspect_with_consent(
+                    Path::new(path),
+                    source,
+                    destination,
+                    None,
+                    allow_loss,
+                )
+            })?;
             print_preflight(layout);
         }
         [action, path, source, destination, commit, flags @ ..]
@@ -128,18 +132,14 @@ fn run() -> io::Result<()> {
             let destination = filesystem(destination)?;
             refuse_retired_mode(allow_shrink, source, destination)?;
             if free_block {
-                if mapping.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "--free-block does not support --ntfs-user-map yet",
-                    ));
-                }
                 ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
-                    partition_conversion::convert_free_block(
+                    partition_conversion::convert_free_block_with_ntfs_mapping(
                         Path::new(path),
                         source,
                         destination,
                         allow_loss,
+                        None,
+                        mapping,
                     )
                 })?;
             } else {
