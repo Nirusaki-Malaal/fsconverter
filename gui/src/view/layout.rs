@@ -4,177 +4,324 @@ use ext4_to_ntfs::adapters::Filesystem;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rgb, AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
 };
 
-use super::{Converter, NextControl, PreviousControl, State};
+use super::{Converter, NextControl, PreviousControl, Stage, State};
 
-const TEXT: u32 = 0xebf2fc;
-const MUTED: u32 = 0x9baec6;
-const BG: u32 = 0x0c1420;
-const CARD: u32 = 0x142031;
-const BORDER: u32 = 0x2a3d54;
-const ACCENT: u32 = 0x76e5c1;
-const GOOD: u32 = 0xa7e9cd;
-const WARN: u32 = 0xffcc8d;
-const ERROR: u32 = 0xffa8ad;
+const TEXT: u32 = 0xf3f3f3;
+const MUTED: u32 = 0x969696;
+const BG: u32 = 0x000000;
+const CARD: u32 = 0x101010;
+const BORDER: u32 = 0x2b2b2b;
+const ACCENT: u32 = 0xececec;
+const GOOD: u32 = 0x81c995;
+const WARN: u32 = 0xe6b76a;
+const ERROR: u32 = 0xf28b82;
 
 impl Converter {
-    fn selection(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn drive_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.controls_locked();
-        let form = card()
-            .child(section_title("Source"))
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .gap_4()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_3()
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div().truncate().child(
-                                    self.partition
-                                        .as_ref()
-                                        .and_then(|img| img.path.file_name())
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| "No source selected".into()),
-                                ),
-                            )
-                            .child(div().text_sm().text_color(rgb(MUTED)).child(
-                                self.partition.as_ref().map_or(
-                                    "Select an offline partition".into(),
-                                    |img| {
-                                        format!(
-                                            "{}  ·  {:.1} MiB",
-                                            img.filesystem.expect("selected filesystem"),
-                                            img.bytes as f64 / 1_048_576.
-                                        )
-                                    },
-                                ),
-                            ))
-                            .children(
-                                self.partition
-                                    .as_ref()
-                                    .and_then(|img| img.path.parent())
-                                    .map(|parent| {
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(rgb(MUTED))
-                                            .child(display(parent))
-                                    }),
-                            ),
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Drives"),
                     )
                     .child(button(
                         "refresh-partitions",
-                        "Refresh",
+                        if self.scanning {
+                            "Scanning…"
+                        } else {
+                            "Refresh"
+                        },
                         false,
-                        !locked,
+                        !locked && !self.scanning,
                         cx.listener(|this, _, _, cx| this.refresh_partitions(cx)),
                     )),
             )
-            .children(self.partitions.as_ref().map(|devices| {
+            .child(
                 div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(self.scan_message.clone()),
+            )
+            .child(
+                div()
+                    .id("drive-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .when(devices.is_empty(), |list| {
-                        list.child("No GPT partitions found")
-                    })
-                    .children(devices.iter().enumerate().map(|(index, device)| {
-                        let selected = device.clone();
-                        let recovery = device.clone();
-                        let detail = if device.mounted {
-                            "Mounted".into()
-                        } else {
-                            device.filesystem.map_or_else(
-                                || "Unknown filesystem".into(),
-                                |kind| kind.to_string(),
-                            )
-                        };
-                        div()
-                            .id(("partition", index))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_sm()
-                                    .child(div().truncate().child(display(&device.path)))
+                    .when(
+                        self.partitions.as_ref().is_some_and(|devices| {
+                            !devices.iter().any(|device| self.advanced || !device.system)
+                        }),
+                        |list| {
+                            list.child(div().p_4().text_sm().text_color(rgb(MUTED)).child(
+                                "No data partitions available. Connect a drive to get started.",
+                            ))
+                        },
+                    )
+                    .children(
+                        self.partitions
+                            .iter()
+                            .flatten()
+                            .filter(|device| self.advanced || !device.system)
+                            .map(|device| {
+                                let selected = self.partition.as_ref().is_some_and(|entry| {
+                                    entry.path == device.path && entry.uuid == device.uuid
+                                });
+                                let selection = device.clone();
+                                let recovery = device.clone();
+                                let filesystem = device
+                                    .filesystem
+                                    .map_or("Unknown".into(), |fs| fs.to_string());
+                                let transport = if device.transport == "usb" {
+                                    "USB drive"
+                                } else {
+                                    "Internal drive"
+                                };
+                                let mut row = div()
+                                    .id(SharedString::from(device.path.display().to_string()))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_4()
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(if selected { ACCENT } else { BORDER }))
+                                    .bg(rgb(if selected { 0x1d1d1d } else { CARD }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(if device.selectable() {
+                                                        TEXT
+                                                    } else {
+                                                        MUTED
+                                                    }))
+                                                    .child(device.title()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_xs()
+                                                    .text_color(rgb(MUTED))
+                                                    .child(capacity(device.bytes)),
+                                            ),
+                                    )
                                     .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                                        "{detail} · {:.1} MiB",
-                                        device.bytes as f64 / 1_048_576.
-                                    ))),
-                            )
-                            .child(button(
-                                "select",
-                                "Select",
-                                false,
-                                !locked && !device.mounted && device.filesystem.is_some(),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.select_source(selected.clone());
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(button(
-                                "recover",
-                                "Recover…",
-                                false,
-                                !locked && !device.mounted,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.pending_recovery = Some(recovery.clone());
-                                    cx.notify();
-                                }),
-                            ))
-                    }))
-            }))
-            .child(div().h(px(1.)).bg(rgb(BORDER)))
-            .child(section_title("Target filesystem"))
-            .child(
-                div().flex().gap_2().children(
-                    [
-                        (Filesystem::Ext4, "ext4"),
-                        (Filesystem::Ntfs, "NTFS"),
-                        (Filesystem::Btrfs, "Btrfs"),
-                    ]
-                    .into_iter()
-                    .map(|(target, label)| {
-                        let enabled = !locked
-                            && self
-                                .partition
-                                .as_ref()
-                                .is_some_and(|img| img.filesystem != Some(target));
-                        button(
-                            label,
-                            label,
-                            self.target == Some(target),
-                            enabled,
-                            cx.listener(move |this, _, _, cx| {
-                                this.target = Some(target);
-                                this.allow_loss = false;
-                                this.clear_validation();
-                                cx.notify();
+                                        "{}  /  {filesystem}",
+                                        device.path.display()
+                                    )))
+                                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                                        "{transport}{}",
+                                        if device.mounted { "  /  Mounted" } else { "" }
+                                    )))
+                                    .when(!device.model.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child(device.model.clone()),
+                                        )
+                                    })
+                                    .when_some(device.blocked_reason.clone(), |row, reason| {
+                                        row.child(
+                                            div().text_xs().text_color(rgb(MUTED)).child(reason),
+                                        )
+                                    });
+                                if device.selectable() && !locked {
+                                    row = row
+                                        .tab_index(0)
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(0x242424)))
+                                        .focus(|style| style.border_color(rgb(ACCENT)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_source(selection.clone());
+                                            cx.notify();
+                                        }));
+                                }
+                                row.when(
+                                    !device.mounted
+                                        && !device.system
+                                        && device.table == "gpt"
+                                        && !device.uuid.is_empty(),
+                                    |row| {
+                                        row.child(div().flex().justify_end().child(button(
+                                            "recover",
+                                            "Recover…",
+                                            false,
+                                            !locked,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.pending_recovery = Some(recovery.clone());
+                                                cx.notify();
+                                            }),
+                                        )))
+                                    },
+                                )
                             }),
-                        )
-                    }),
-                ),
-            );
-        form.when(self.target.is_some(), |form| {
-            form.child(
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Auto-detect is on. Drives update as you connect them."),
+            )
+    }
+
+    fn conversion(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locked = self.controls_locked();
+        let form = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Convert filesystem"),
+            )
+            .child(
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Recovery data uses space after the existing filesystem."),
+                    .child("Choose a drive, choose a format. Preparation runs automatically."),
             )
-        })
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(rgb(CARD))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Selected drive"),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(
+                                self.partition
+                                    .as_ref()
+                                    .map(|entry| entry.title())
+                                    .unwrap_or_else(|| "Choose a drive on the left".into()),
+                            ),
+                    )
+                    .when_some(self.partition.as_ref(), |summary, device| {
+                        summary.child(div().text_sm().text_color(rgb(MUTED)).child(format!(
+                            "{}  /  {}  /  {}",
+                            device.path.display(),
+                            capacity(device.bytes),
+                            device.filesystem.unwrap()
+                        )))
+                    }),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Convert to"),
+            )
+            .child(
+                div().flex().gap_3().children(
+                    [
+                        (Filesystem::Ext4, "ext4", "Linux filesystem"),
+                        (Filesystem::Ntfs, "NTFS", "Windows filesystem"),
+                        (Filesystem::Btrfs, "Btrfs", "Linux filesystem"),
+                    ]
+                    .into_iter()
+                    .map(|(target, label, description)| {
+                        let current = self
+                            .partition
+                            .as_ref()
+                            .is_some_and(|entry| entry.filesystem == Some(target));
+                        let enabled = !locked && self.partition.is_some() && !current;
+                        let selected = self.target == Some(target);
+                        let row = div()
+                            .id(SharedString::from(format!("target-{label}")))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_4()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(if selected { ACCENT } else { BORDER }))
+                            .bg(rgb(if selected { ACCENT } else { CARD }))
+                            .text_color(rgb(if selected {
+                                BG
+                            } else if enabled {
+                                TEXT
+                            } else {
+                                MUTED
+                            }))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(label),
+                            )
+                            .child(div().text_xs().child(if current {
+                                "Current format"
+                            } else {
+                                description
+                            }));
+                        if enabled {
+                            row.tab_index(0)
+                                .cursor_pointer()
+                                .focus(|style| style.border_color(rgb(ACCENT)))
+                                .hover(move |style| {
+                                    style.bg(rgb(if selected { 0xd8d8d8 } else { 0x222222 }))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.target = Some(target);
+                                    this.clear_validation();
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else {
+                            row.into_any_element()
+                        }
+                    }),
+                ),
+            );
+        form.child(button("advanced", if self.advanced { "Hide advanced options" } else { "Advanced options" }, false, !locked, cx.listener(|this, _, _, cx| {
+            this.advanced = !this.advanced; cx.notify();
+        })))
+        .when(self.advanced, |form| form
         .when(
             self.target.is_some()
                 && self
@@ -204,7 +351,7 @@ impl Converter {
                             !locked,
                             cx.listener(|this, _, _, cx| {
                                 this.ntfs_mapping = None;
-                                this.allow_loss = false;
+                                this.allow_loss = true;
                                 this.clear_validation();
                                 cx.notify();
                             }),
@@ -244,11 +391,19 @@ impl Converter {
                 ))
             },
         )
+        .child(toggle("force-unmount", "Unmount the selected partition automatically", self.force_unmount, !locked, cx.listener(|this, _, _, cx| {
+            this.force_unmount = !this.force_unmount; this.clear_validation(); cx.notify();
+        })))
+        .when(self.partition.as_ref().is_some_and(|p|p.mounted) && self.force_unmount, |form| form.child(div().text_sm().text_color(rgb(WARN)).child("Preflight will unmount this partition. A checked force fallback is available; open files stop preparation.")))
+        .when(self.target == Some(Filesystem::Btrfs), |form| form
+            .child(toggle("btrfs-max-speed", "Maximum speed for Btrfs", self.btrfs_max_speed, !locked,
+                cx.listener(|this, _, _, cx| { this.btrfs_max_speed = !this.btrfs_max_speed; this.clear_validation(); cx.notify(); })))
+            .child(div().text_sm().text_color(rgb(MUTED)).child("Skips content verification and creates files without data checksums. Metadata checksums and recovery stay enabled.")))
         .child(toggle(
             "verify-contents",
             "Verify file contents (slower)",
-            self.verify_contents,
-            !locked,
+            self.content_verification_enabled(),
+            !locked && !self.maximum_speed_enabled(),
             cx.listener(|this, _, _, cx| {
                 this.verify_contents = !this.verify_contents;
                 this.clear_validation();
@@ -271,31 +426,72 @@ impl Converter {
                 "Mixed mode supports resident NTFS files and reversible alternate streams. Existing stream blocks are reused; resident values need free clusters. Compressed data remains unsupported.",
             ))
         })
-        .when(!self.verify_contents, |form| {
+        .when(!self.content_verification_enabled(), |form| {
             form.child(div().text_sm().text_color(rgb(WARN)).child(
                 "Fast mode skips full content comparisons. Data corruption may go undetected. Filesystem and block-location checks still run.",
             ))
-        })
+        }))
     }
 
     fn activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (title, detail, color, progress) = match &self.state {
             State::Ready => (
                 "Ready",
-                "Select a source and target to run preflight.".into(),
+                "Select a drive and a target format to begin.".into(),
                 MUTED,
                 0.,
             ),
             State::Loading => ("Finding filesystems", "".into(), MUTED, 0.08),
             State::Running { commit, stage } => (
                 stage.label(),
-                if *commit {
-                    "Progress by conversion stage".into()
-                } else {
-                    "Preflight · source stays unchanged".into()
-                },
+                self.work
+                    .as_ref()
+                    .map(|(done, total, label)| {
+                        format!(
+                            "{label}: {done}/{total} ({}%)",
+                            done.saturating_mul(100) / total
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        if *commit {
+                            "Preparing and converting automatically".into()
+                        } else {
+                            "Checking conversion without resizing".into()
+                        }
+                    }),
                 ACCENT,
-                stage.position(),
+                self.work
+                    .as_ref()
+                    .map(|(done, total, description)| {
+                        let start = match stage {
+                            Stage::Check => 0.,
+                            Stage::Prepare => 0.12,
+                            Stage::Convert => 0.28,
+                            Stage::Verify => 0.65,
+                            Stage::Publish => {
+                                if description.starts_with("Validating") {
+                                    0.82
+                                } else {
+                                    0.90
+                                }
+                            }
+                        };
+                        let end = match stage {
+                            Stage::Check => 0.12,
+                            Stage::Prepare => 0.28,
+                            Stage::Convert => 0.65,
+                            Stage::Verify => 0.82,
+                            Stage::Publish => {
+                                if description.starts_with("Validating") {
+                                    0.90
+                                } else {
+                                    0.99
+                                }
+                            }
+                        };
+                        start + (end - start) * (*done as f32 / *total as f32)
+                    })
+                    .unwrap_or_else(|| stage.position()),
             ),
             State::Checked => (
                 "Preflight passed",
@@ -312,7 +508,10 @@ impl Converter {
                 0.,
             ),
         };
-        card()
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
             .child(
                 div()
                     .flex()
@@ -320,6 +519,20 @@ impl Converter {
                     .justify_between()
                     .gap_2()
                     .child(section_title("Activity"))
+                    .child(button(
+                        "show-logs",
+                        if self.show_logs {
+                            "Hide details"
+                        } else {
+                            "Show verbose details"
+                        },
+                        false,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_logs = !this.show_logs;
+                            cx.notify();
+                        }),
+                    ))
                     .child(button(
                         "copy-log",
                         "Copy log",
@@ -351,28 +564,33 @@ impl Converter {
                     )
                     .child(div().text_sm().text_color(rgb(MUTED)).child(detail)),
             )
-            .child(
-                div()
-                    .id("logs")
-                    .flex_1()
-                    .min_h(px(85.))
-                    .overflow_y_scroll()
-                    .rounded_md()
-                    .bg(rgb(BG))
-                    .p_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .when(self.log.is_empty(), |panel| {
-                                panel.child("Conversion details appear here.")
-                            })
-                            .children(self.log.iter().rev().map(|line| div().child(line.clone()))),
-                    ),
-            )
+            .when(self.show_logs, |activity| {
+                activity.child(
+                    div()
+                        .id("logs")
+                        .flex_1()
+                        .min_h(px(120.))
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .rounded_md()
+                        .bg(rgb(BG))
+                        .p_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .when(self.log.is_empty(), |panel| {
+                                    panel.child("Conversion details appear here.")
+                                })
+                                .children(
+                                    self.log.iter().rev().map(|line| div().child(line.clone())),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn actions(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -413,21 +631,10 @@ impl Converter {
                 .into_any_element();
         }
         if self.confirm {
-            let prompt = format!(
-                "Convert {} to {} in place?{}{}",
-                self.partition.as_ref().unwrap().path.display(),
-                self.target.unwrap(),
-                if self.allow_rewriting {
-                    " Mixed mode may rewrite resident NTFS file and stream values."
-                } else {
-                    ""
-                },
-                if self.verify_contents {
-                    ""
-                } else {
-                    " Full content verification is disabled."
-                },
-            );
+            let prompt = format!("Convert {} to {}? Filesystem metadata and permissions will be translated to supported equivalents.{}{}",
+                self.partition.as_ref().unwrap().path.display(),self.target.unwrap(),
+                if self.content_verification_enabled() { "" } else { " Full content verification is disabled." },
+                if self.maximum_speed_enabled() { " Btrfs files will not have data checksums." } else { "" });
             return div()
                 .flex()
                 .items_center()
@@ -458,7 +665,7 @@ impl Converter {
             && !matches!(self.state, State::Complete(_))
             && self.partition.is_some()
             && self.target.is_some();
-        let can_convert = !self.controls_locked() && matches!(self.state, State::Checked);
+        let can_convert = can_check;
         div()
             .flex()
             .items_center()
@@ -468,29 +675,29 @@ impl Converter {
                 div()
                     .text_sm()
                     .text_color(rgb(MUTED))
-                    .child("Offline GPT partitions"),
+                    .child("Your drive is checked before conversion begins."),
             )
             .child(
                 div()
                     .flex()
                     .gap_2()
-                    .child(button(
-                        "preflight",
-                        "Run preflight",
-                        false,
-                        can_check,
-                        cx.listener(|this, _, _, cx| this.start(false, cx)),
-                    ))
+                    .when(self.advanced, |actions| {
+                        actions.child(button(
+                            "preflight",
+                            "Run preflight",
+                            false,
+                            can_check,
+                            cx.listener(|this, _, _, cx| this.start(false, cx)),
+                        ))
+                    })
                     .child(button(
                         "convert",
-                        "Review conversion",
+                        "Convert partition",
                         true,
                         can_convert,
                         cx.listener(|this, _, _, cx| {
-                            if matches!(this.state, State::Checked) {
-                                this.confirm = true;
-                                cx.notify();
-                            }
+                            this.confirm = true;
+                            cx.notify();
                         }),
                     )),
             )
@@ -500,7 +707,8 @@ impl Converter {
 
 impl Render for Converter {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let selection = self.selection(cx);
+        let drives = self.drive_list(cx);
+        let conversion = self.conversion(cx);
         let activity = self.activity(cx);
         let actions = self.actions(cx);
         div()
@@ -511,38 +719,41 @@ impl Render for Converter {
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
-            .p_6()
+            .font_family("Noto Sans")
             .flex()
             .flex_col()
-            .gap_4()
             .child(
                 div()
+                    .px_6()
+                    .py_4()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .justify_between()
                     .child(
                         div()
-                            .w(px(36.))
-                            .h(px(36.))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .bg(rgb(0x1e453e))
-                            .rounded_lg()
-                            .text_color(rgb(ACCENT))
-                            .child("⇄"),
+                            .gap_3()
+                            .child(
+                                gpui::img(logo())
+                                    .w(px(40.))
+                                    .h(px(40.))
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("fsconverter"),
+                            ),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_xl().child("fsconverter"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child("Filesystem conversion"),
-                            ),
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("In-place filesystem conversion"),
                     ),
             )
             .child(
@@ -550,37 +761,52 @@ impl Render for Converter {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap_4()
                     .child(
                         div()
-                            .id("selection")
+                            .w(px(340.))
+                            .flex_none()
+                            .p_5()
+                            .border_r_1()
+                            .border_color(rgb(BORDER))
+                            .child(drives),
+                    )
+                    .child(
+                        div()
+                            .id("workspace")
                             .flex_1()
                             .min_w_0()
+                            .p_6()
                             .overflow_y_scroll()
-                            .child(selection),
-                    )
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(activity)),
+                            .flex()
+                            .flex_col()
+                            .gap_6()
+                            .child(conversion)
+                            .child(activity),
+                    ),
             )
-            .child(actions)
+            .child(
+                div()
+                    .px_6()
+                    .py_4()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(actions),
+            )
+    }
+}
+
+fn capacity(bytes: u64) -> String {
+    if bytes >= 1_000_000_000_000 {
+        format!("{:.1} TB", bytes as f64 / 1_000_000_000_000.)
+    } else if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1_000_000.)
     }
 }
 
 fn display(path: &Path) -> String {
     path.display().to_string()
-}
-
-fn card() -> gpui::Div {
-    div()
-        .min_w_0()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
 }
 
 fn section_title(text: &'static str) -> impl IntoElement {
@@ -598,11 +824,11 @@ fn button(
     click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let (background, foreground) = if !enabled {
-        (0x202f40, 0x8193a9)
+        (0x161616, 0x626262)
     } else if primary {
-        (ACCENT, 0x0b2320)
+        (ACCENT, BG)
     } else {
-        (0x24374d, TEXT)
+        (0x1b1b1b, TEXT)
     };
     let button = div()
         .id(id)
@@ -622,7 +848,7 @@ fn button(
             .tab_index(0)
             .focus(|style| style.border_1().border_color(rgb(ACCENT)))
             .cursor_pointer()
-            .hover(move |button| button.bg(rgb(if primary { 0xa0f4d7 } else { 0x324e6c })))
+            .hover(move |button| button.bg(rgb(if primary { 0xd8d8d8 } else { 0x2a2a2a })))
             .on_click(click)
             .into_any_element()
     } else {
@@ -669,4 +895,15 @@ fn toggle(
     } else {
         element.into_any_element()
     }
+}
+
+fn logo() -> std::sync::Arc<gpui::Image> {
+    static LOGO: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../assets/logo.png").to_vec(),
+        ))
+    })
+    .clone()
 }

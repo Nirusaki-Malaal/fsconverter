@@ -29,6 +29,22 @@ fn main() -> ExitCode {
             }
         };
     }
+    if first
+        .as_deref()
+        .is_some_and(|arg| arg == "--list-partitions")
+        && args.len() == 0
+    {
+        return match partitions::diagnostics() {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("FS-DETECT {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let initial = match (first.as_deref(), args.next(), args.next()) {
         (None, None, None) => None,
         (Some(flag), Some(path), None) if flag == "--partition" => Some(PathBuf::from(path)),
@@ -44,16 +60,19 @@ fn main() -> ExitCode {
             KeyBinding::new("shift-tab", view::PreviousControl, None),
         ]);
         cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
+            // Leave the platform close callback before tearing down its client.
+            cx.defer(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            });
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(960.), px(720.)), cx);
+        let bounds = Bounds::centered(None, size(px(1120.), px(820.)), cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(730.), px(620.))),
+                window_min_size: Some(size(px(900.), px(650.))),
                 ..Default::default()
             },
             |window, cx| {

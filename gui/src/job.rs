@@ -16,7 +16,11 @@ pub struct Job {
     pub target: Filesystem,
     pub allow_loss: bool,
     pub verify_contents: bool,
+    pub btrfs_data_checksums: bool,
     pub allow_rewriting: bool,
+    pub free_block: bool,
+    pub auto_prepare: bool,
+    pub force_unmount: bool,
     pub ntfs_mapping: Option<PathBuf>,
     pub commit: bool,
 }
@@ -36,11 +40,23 @@ impl Job {
             self.target.to_string().into(),
             if self.allow_loss { "yes" } else { "no" }.into(),
         ];
+        if !self.btrfs_data_checksums {
+            args.push("--no-btrfs-data-checksums".into());
+        }
         if !self.verify_contents {
             args.push("--skip-content-verification".into());
         }
         if self.allow_rewriting {
             args.push("--allow-data-rewrite".into());
+        }
+        if self.free_block {
+            args.push("--free-block".into());
+        }
+        if self.auto_prepare {
+            args.push("--auto-prepare".into());
+        }
+        if self.force_unmount {
+            args.push("--force-unmount".into());
         }
         args.extend(self.ntfs_mapping.map(PathBuf::into_os_string));
         args
@@ -90,13 +106,25 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                 _ => return Err(invalid("Invalid metadata consent.")),
             };
             let mut verify_contents = true;
+            let mut btrfs_data_checksums = true;
             let mut allow_rewriting = false;
+            let mut free_block = false;
+            let mut auto_prepare = false;
+            let mut force_unmount = false;
             let mut mapping = mapping;
             while let [flag, rest @ ..] = mapping {
                 if flag == "--skip-content-verification" && verify_contents {
                     verify_contents = false;
+                } else if flag == "--no-btrfs-data-checksums" && btrfs_data_checksums {
+                    btrfs_data_checksums = false;
                 } else if flag == "--allow-data-rewrite" && !allow_rewriting {
                     allow_rewriting = true;
+                } else if flag == "--free-block" && !free_block {
+                    free_block = true;
+                } else if flag == "--auto-prepare" && !auto_prepare {
+                    auto_prepare = true;
+                } else if flag == "--force-unmount" && !force_unmount {
+                    force_unmount = true;
                 } else if flag.to_string_lossy().starts_with("--") {
                     return Err(invalid("Invalid or duplicate worker option."));
                 } else {
@@ -109,6 +137,68 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                 [path] => Some(Path::new(path)),
                 _ => return Err(invalid("Invalid mapping arguments.")),
             };
+            if !btrfs_data_checksums && destination != Filesystem::Btrfs {
+                return Err(invalid(
+                    "File-data checksum selection applies only to Btrfs destinations.",
+                ));
+            }
+            let _data_policy =
+                ext4_to_ntfs::engine::verification::btrfs_data_policy(btrfs_data_checksums);
+            if auto_prepare && !free_block {
+                return Err(invalid(
+                    "Automatic tail preparation requires the free-block backend.",
+                ));
+            }
+            if let Some(mapping) = mapping {
+                partition_conversion::check_ntfs_mapping(source, destination, allow_loss, mapping)?;
+            } else {
+                partition_conversion::validate_consent(
+                    Route::between(source, destination)?,
+                    allow_loss,
+                )?;
+            }
+            if force_unmount {
+                ext4_to_ntfs::image::partition_prepare::unmount_selected(path, Some(uuid))?;
+            }
+            if free_block {
+                return ext4_to_ntfs::engine::verification::with_content_verification(
+                    verify_contents,
+                    || {
+                        ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || {
+                            use ext4_to_ntfs::image::partition_prepare;
+                            if action == "convert" {
+                                if auto_prepare {
+                                    partition_prepare::prepare_automatic(path, source, Some(uuid))?;
+                                }
+                                return partition_conversion::convert_free_block_with_ntfs_mapping(
+                                    path,
+                                    source,
+                                    destination,
+                                    allow_loss,
+                                    Some(uuid),
+                                    mapping,
+                                );
+                            }
+                            if auto_prepare {
+                                let plan =
+                                    partition_prepare::check_automatic(path, source, Some(uuid))?;
+                                if let Some(target) = plan.resize_to {
+                                    println!("Automatic preflight passed: {source} will be prepared from {} to {target} bytes during conversion. No filesystem resize was performed by preflight.",plan.volume_bytes);
+                                    return Ok(());
+                                }
+                            }
+                            partition_preflight::check_free_block(
+                                path,
+                                source,
+                                destination,
+                                Some(uuid),
+                            )?;
+                            println!("Automatic preflight passed. Recovery space will be allocated and managed internally.");
+                            Ok(())
+                        })
+                    },
+                );
+            }
             if action == "convert" {
                 if !verify_contents {
                     println!("Full file-content verification disabled. Filesystem structure and file-block protection checks remain enabled.");
@@ -137,13 +227,15 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                     allow_loss,
                 )?;
             }
-            let range = ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || partition_preflight::inspect_with_consent(
-                path,
-                source,
-                destination,
-                Some(uuid),
-                allow_loss,
-            ))?
+            let range = ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || {
+                partition_preflight::inspect_with_consent(
+                    path,
+                    source,
+                    destination,
+                    Some(uuid),
+                    allow_loss,
+                )
+            })?
             .snapshot_range();
             println!("Snapshot range {}..{} bytes. The conversion will stage and verify the result before merging.", range.start, range.end);
             Ok(())
@@ -165,20 +257,20 @@ impl Stage {
     pub fn label(self) -> &'static str {
         match self {
             Self::Check => "Checking source",
-            Self::Prepare => "Preparing partition snapshot",
+            Self::Prepare => "Preparing conversion",
             Self::Convert => "Converting filesystem",
             Self::Verify => "Verifying output",
-            Self::Publish => "Merging into partition",
+            Self::Publish => "Applying filesystem metadata",
         }
     }
 
     pub fn position(self) -> f32 {
         match self {
-            Self::Check => 0.12,
-            Self::Prepare => 0.28,
-            Self::Convert => 0.55,
-            Self::Verify => 0.78,
-            Self::Publish => 0.92,
+            Self::Check => 0.02,
+            Self::Prepare => 0.12,
+            Self::Convert => 0.28,
+            Self::Verify => 0.65,
+            Self::Publish => 0.82,
         }
     }
 
@@ -222,6 +314,11 @@ impl Failure {
 
 pub enum Event {
     Progress(Stage),
+    Work {
+        done: u64,
+        total: u64,
+        description: String,
+    },
     Log(String),
     Finished(Result<(), Failure>),
 }
@@ -249,7 +346,19 @@ fn start_worker(args: Vec<OsString>) -> Receiver<Event> {
 }
 
 fn launch(args: Vec<OsString>, sender: &Sender<Event>) -> io::Result<Result<(), Failure>> {
-    let executable = std::env::current_exe()?;
+    let mut executable = std::env::current_exe()?;
+    // The GUI can remain open while a new build replaces its executable. Use
+    // that new worker instead of Linux's deleted-inode pseudo pathname.
+    if !executable.try_exists()? {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        if let Some(path) = executable
+            .as_os_str()
+            .as_bytes()
+            .strip_suffix(b" (deleted)")
+        {
+            executable = PathBuf::from(OsString::from_vec(path.to_vec()));
+        }
+    }
     let mut child = Command::new("/usr/bin/pkexec")
         .arg(executable)
         .args(args)
@@ -307,6 +416,23 @@ fn read_lines(
                 let _ = sender.send(Event::Progress(stage));
                 continue;
             }
+            if let Some(work) = line.strip_prefix("FSCONVERTER_PROGRESS ") {
+                let mut fields = work.splitn(3, ' ');
+                if let (Some(done), Some(total), Some(description)) = (
+                    fields.next().and_then(|s| s.parse::<u64>().ok()),
+                    fields.next().and_then(|s| s.parse::<u64>().ok()),
+                    fields.next(),
+                ) {
+                    if total != 0 && done <= total {
+                        let _ = sender.send(Event::Work {
+                            done,
+                            total,
+                            description: description.to_owned(),
+                        });
+                    }
+                }
+                continue;
+            }
             if let Some((code, message)) = line
                 .strip_prefix("FSCONVERTER_ERROR ")
                 .and_then(|line| line.split_once(' '))
@@ -323,4 +449,39 @@ fn read_lines(
         }
     }
     Ok(error)
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+    fn arguments(target: &str, flags: &[&str]) -> Vec<OsString> {
+        [
+            "check",
+            "/nonexistent-fsconverter-test-device",
+            "identity",
+            "ext4",
+            target,
+            "yes",
+        ]
+        .into_iter()
+        .chain(flags.iter().copied())
+        .map(Into::into)
+        .collect()
+    }
+    #[test]
+    fn checksum_option_is_rejected_before_accessing_other_target_devices() {
+        let error = worker(arguments("ntfs", &["--no-btrfs-data-checksums"])).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("only to Btrfs"));
+    }
+    #[test]
+    fn duplicate_checksum_options_fail_before_accessing_the_device() {
+        let error = worker(arguments(
+            "btrfs",
+            &["--no-btrfs-data-checksums", "--no-btrfs-data-checksums"],
+        ))
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("duplicate"));
+    }
 }
