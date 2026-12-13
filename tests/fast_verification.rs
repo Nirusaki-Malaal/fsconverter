@@ -3,8 +3,8 @@
 use std::fs::File;
 use std::process::Command;
 
-use ext4_to_ntfs::engine::verification::with_content_verification;
-use ext4_to_ntfs::ext4::Ext4Reader;
+use fsconverter::engine::verification::with_content_verification;
+use fsconverter::ext4::Ext4Reader;
 
 #[test]
 fn fast_mode_checks_empty_nonempty_and_large_file_lengths() {

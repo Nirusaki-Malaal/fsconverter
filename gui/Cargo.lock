@@ -1592,15 +1592,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ext4-to-ntfs"
-version = "0.1.0"
-dependencies = [
- "rustix 1.1.6",
- "tempfile",
- "xattr 1.7.0",
-]
-
-[[package]]
 name = "fastrand"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1810,10 +1801,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsconverter"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.6",
+ "tempfile",
+ "xattr 1.7.0",
+]
+
+[[package]]
 name = "fsconverter-gui"
 version = "0.1.0"
 dependencies = [
- "ext4-to-ntfs",
+ "fsconverter",
  "gpui",
  "serde_json",
 ]

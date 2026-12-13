@@ -7,9 +7,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use crate::partitions::Entry;
-use ext4_to_ntfs::adapters::{Filesystem, Route};
-use ext4_to_ntfs::engine::progress;
-use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+use fsconverter::adapters::{Filesystem, Route};
+use fsconverter::engine::progress;
+use fsconverter::image::{partition_conversion, partition_preflight};
 
 pub struct Job {
     pub partition: Entry,
@@ -78,7 +78,7 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
     progress::enable();
     match (action.to_str(), route) {
         (Some("recover"), []) => {
-            use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+            use fsconverter::image::partition_transaction::RecoveryOutcome;
             let result = partition_conversion::recover_identified(path, Some(uuid))?;
             println!(
                 "{}",
@@ -143,7 +143,7 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                 ));
             }
             let _data_policy =
-                ext4_to_ntfs::engine::verification::btrfs_data_policy(btrfs_data_checksums);
+                fsconverter::engine::verification::btrfs_data_policy(btrfs_data_checksums);
             if auto_prepare && !free_block {
                 return Err(invalid(
                     "Automatic tail preparation requires the free-block backend.",
@@ -158,14 +158,14 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                 )?;
             }
             if force_unmount {
-                ext4_to_ntfs::image::partition_prepare::unmount_selected(path, Some(uuid))?;
+                fsconverter::image::partition_prepare::unmount_selected(path, Some(uuid))?;
             }
             if free_block {
-                return ext4_to_ntfs::engine::verification::with_content_verification(
+                return fsconverter::engine::verification::with_content_verification(
                     verify_contents,
                     || {
-                        ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || {
-                            use ext4_to_ntfs::image::partition_prepare;
+                        fsconverter::engine::mixed::with_rewriting(allow_rewriting, || {
+                            use fsconverter::image::partition_prepare;
                             if action == "convert" {
                                 if auto_prepare {
                                     partition_prepare::prepare_automatic(path, source, Some(uuid))?;
@@ -203,10 +203,10 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                 if !verify_contents {
                     println!("Full file-content verification disabled. Filesystem structure and file-block protection checks remain enabled.");
                 }
-                return ext4_to_ntfs::engine::verification::with_content_verification(
+                return fsconverter::engine::verification::with_content_verification(
                     verify_contents,
                     || {
-                        ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || {
+                        fsconverter::engine::mixed::with_rewriting(allow_rewriting, || {
                             partition_conversion::convert_with_ntfs_mapping(
                                 path,
                                 source,
@@ -227,7 +227,7 @@ pub fn worker(arguments: Vec<OsString>) -> io::Result<()> {
                     allow_loss,
                 )?;
             }
-            let range = ext4_to_ntfs::engine::mixed::with_rewriting(allow_rewriting, || {
+            let range = fsconverter::engine::mixed::with_rewriting(allow_rewriting, || {
                 partition_preflight::inspect_with_consent(
                     path,
                     source,

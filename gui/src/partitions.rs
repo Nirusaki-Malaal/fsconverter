@@ -1,5 +1,5 @@
 //! Read-only device discovery. Unsupported devices stay visible with a reason.
-use ext4_to_ntfs::adapters::Filesystem;
+use fsconverter::adapters::Filesystem;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;

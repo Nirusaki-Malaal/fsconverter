@@ -8,9 +8,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ext4_to_ntfs::adapters::Filesystem;
-use ext4_to_ntfs::filesystem_checks::read_ext4_layout;
-use ext4_to_ntfs::image::partition_journal::{
+use fsconverter::adapters::Filesystem;
+use fsconverter::filesystem_checks::read_ext4_layout;
+use fsconverter::image::partition_journal::{
     Journal, Layout, Recovery, Transaction, JOURNAL_BYTES,
 };
 
@@ -292,8 +292,8 @@ fn journal_phases_survive_reopening_a_gpt_partition() {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
 fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
-    use ext4_to_ntfs::image::partition_snapshot::DeviceSnapshot;
-    use ext4_to_ntfs::image::partition_transaction::{convert, recover, RecoveryOutcome};
+    use fsconverter::image::partition_snapshot::DeviceSnapshot;
+    use fsconverter::image::partition_transaction::{convert, recover, RecoveryOutcome};
     use std::cell::Cell;
 
     let (fixture, disk, _loop, partition) = gpt_fixture(256);
@@ -313,7 +313,7 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
             .arg("32768"),
     );
 
-    let check = ext4_to_ntfs::engine::btrfs::stage_ext4_partition(&partition, &partition);
+    let check = fsconverter::engine::btrfs::stage_ext4_partition(&partition, &partition);
     assert!(check
         .unwrap_err()
         .to_string()
@@ -339,13 +339,13 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
     let restore = fixture.path().join("restored");
     std::fs::create_dir(&restore).unwrap();
     let stage = |source: &Path, target: &Path| {
-        ext4_to_ntfs::engine::btrfs::stage_ext4_partition(source, target)?;
+        fsconverter::engine::btrfs::stage_ext4_partition(source, target)?;
         if interrupted_stage.replace(false) {
             return Err(io::Error::other("test stopped before merge intent"));
         }
         let source = File::open(source)?;
         let reader =
-            ext4_to_ntfs::ext4::Ext4Reader::open(&source, tx.layout.snapshot_range().start)?;
+            fsconverter::ext4::Ext4Reader::open(&source, tx.layout.snapshot_range().start)?;
         Ok(reader.scan()?.data_map)
     };
     let verify = |target: &Path| {
@@ -452,8 +452,8 @@ fn rust_backend_recovers_interrupted_ext4_to_btrfs_transaction() {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
 fn partition_entry_point_discards_staging_and_converts() {
-    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
-    use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+    use fsconverter::image::partition_transaction::RecoveryOutcome;
+    use fsconverter::image::{partition_conversion, partition_preflight};
 
     let (fixture, disk, _device, partition) = gpt_fixture(256);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
@@ -556,7 +556,7 @@ fn killed_conversion_child() {
         std::fs::read_to_string(format!("/sys/class/block/loop{number}/loop/backing_file"))
             .unwrap();
     assert_eq!(Path::new(backing.trim_end()), disk);
-    use ext4_to_ntfs::image::partition_conversion;
+    use fsconverter::image::partition_conversion;
     match std::env::var("FSCONVERTER_CRASH_PHASE").as_deref() {
         Ok("ntfs-trailer") => partition_conversion::ext4_to_ntfs(&partition).unwrap(),
         Ok("ext4-mid-merge") => partition_conversion::btrfs_to_ext4(&partition).unwrap(),
@@ -590,8 +590,8 @@ fn killed_reverse_conversion_recovers_after_kernel_claims_are_released() {
 }
 
 fn check_process_interruption(phase: &str) {
-    use ext4_to_ntfs::image::partition_conversion;
-    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+    use fsconverter::image::partition_conversion;
+    use fsconverter::image::partition_transaction::RecoveryOutcome;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
 
@@ -858,7 +858,7 @@ exec "$FSCONVERTER_REAL_NTFSFIX" "$@"
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and ntfs-3g"]
 fn ntfs_to_ext4_checks_consent_and_boot_records_before_merging() {
-    use ext4_to_ntfs::image::partition_conversion;
+    use fsconverter::image::partition_conversion;
 
     let (fixture, disk, _device, partition) = gpt_fixture(256);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
@@ -909,7 +909,7 @@ fn ntfs_to_ext4_checks_consent_and_boot_records_before_merging() {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and ntfsresize"]
 fn ntfs_import_accepts_a_shrunk_volume_with_a_physical_alternate() {
-    use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+    use fsconverter::image::{partition_conversion, partition_preflight};
 
     let (fixture, disk, _device, partition) = gpt_fixture(256);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
@@ -981,7 +981,7 @@ fn ntfs_import_accepts_a_shrunk_volume_with_a_physical_alternate() {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper, ntfs-3g and btrfs-progs"]
 fn ntfs_to_btrfs_partition_preserves_data_and_boundaries() {
-    use ext4_to_ntfs::image::partition_conversion;
+    use fsconverter::image::partition_conversion;
 
     let (fixture, disk, _device, partition) = gpt_fixture(512);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
@@ -1150,8 +1150,8 @@ fn simultaneous_converters_on_partition_aliases_allow_one_writer() {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and NTFS tools"]
 fn direct_ntfs_export_refuses_filename_changes() {
-    use ext4_to_ntfs::image::partition_conversion;
-    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
+    use fsconverter::image::partition_conversion;
+    use fsconverter::image::partition_transaction::RecoveryOutcome;
 
     let (fixture, _disk, _device, partition) = gpt_fixture(256);
     let tree = fixture.path().join("tree");
@@ -1212,7 +1212,7 @@ fn ntfs_round_trip_preserves_geometry_and_contents() {
 }
 
 fn check_ntfs_geometry_and_contents(round_trip: bool) {
-    use ext4_to_ntfs::image::partition_conversion;
+    use fsconverter::image::partition_conversion;
 
     let (fixture, disk, _device, partition) = gpt_fixture(256);
     let table = checked(Command::new("sfdisk").arg("--dump").arg(&disk));
@@ -1318,8 +1318,8 @@ fn check_ntfs_geometry_and_contents(round_trip: bool) {
 #[test]
 #[ignore = "requires Linux loop devices, sfdisk, device mapper and btrfs-progs"]
 fn btrfs_to_ext4_partition_preserves_data_and_survives_snapshot_overflow() {
-    use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
-    use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+    use fsconverter::image::partition_transaction::RecoveryOutcome;
+    use fsconverter::image::{partition_conversion, partition_preflight};
 
     for partition_mib in [129, 256] {
         let (fixture, disk, _device, partition) = gpt_fixture(partition_mib);

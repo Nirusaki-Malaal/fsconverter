@@ -3,10 +3,10 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use ext4_to_ntfs::adapters::Filesystem;
-use ext4_to_ntfs::image::partition_journal::{inspect_partition, Recovery};
-use ext4_to_ntfs::image::partition_transaction::RecoveryOutcome;
-use ext4_to_ntfs::image::{partition_conversion, partition_preflight};
+use fsconverter::adapters::Filesystem;
+use fsconverter::image::partition_journal::{inspect_partition, Recovery};
+use fsconverter::image::partition_transaction::RecoveryOutcome;
+use fsconverter::image::{partition_conversion, partition_preflight};
 
 const USAGE: &str = "Usage:
   partition-converter status GPT_PARTITION
@@ -113,7 +113,7 @@ fn run() -> io::Result<()> {
             if let Some(path) = mapping {
                 partition_conversion::check_ntfs_mapping(source, destination, allow_loss, path)?;
             }
-            let layout = ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
+            let layout = fsconverter::engine::mixed::with_rewriting(rewrite, || {
                 partition_preflight::inspect_with_consent(
                     Path::new(path),
                     source,
@@ -132,7 +132,7 @@ fn run() -> io::Result<()> {
             let destination = filesystem(destination)?;
             refuse_retired_mode(allow_shrink, source, destination)?;
             if free_block {
-                ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
+                fsconverter::engine::mixed::with_rewriting(rewrite, || {
                     partition_conversion::convert_free_block_with_ntfs_mapping(
                         Path::new(path),
                         source,
@@ -143,7 +143,7 @@ fn run() -> io::Result<()> {
                     )
                 })?;
             } else {
-                ext4_to_ntfs::engine::mixed::with_rewriting(rewrite, || {
+                fsconverter::engine::mixed::with_rewriting(rewrite, || {
                     partition_conversion::convert_with_ntfs_mapping(
                         Path::new(path),
                         source,
@@ -178,7 +178,7 @@ fn refuse_retired_mode(
     ))
 }
 
-fn print_preflight(layout: ext4_to_ntfs::image::partition_journal::Layout) {
+fn print_preflight(layout: fsconverter::image::partition_journal::Layout) {
     let range = layout.snapshot_range();
     println!(
         "Read-only preflight passed. Snapshot range: {}..{} bytes. Conversion must still stage and verify the result.",

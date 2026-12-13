@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ext4_to_ntfs::adapters::Filesystem;
+use fsconverter::adapters::Filesystem;
 use gpui::{AppContext, Context, FocusHandle, PathPromptOptions, Window};
 
 use crate::job::{self, Event, Failure, Job, Stage};
